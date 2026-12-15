@@ -60,6 +60,11 @@ sentences.
   second or two behind.
 - In other browsers it falls back to 6-second audio clips sent to Gemini, which
   runs several seconds behind.
+- **Predict** (on by default, button in Live mode): while someone is mid-sentence,
+  Gemini guesses how the sentence will continue and shows it on a yellow "Guess"
+  line. It is a guess, not what was said, and it disappears when the sentence
+  ends. It sends a Gemini request about every 1.5 seconds of speech, so it uses
+  far more quota than the rest of the app. Turn it off to save quota.
 - It hears the device microphone. For an online call, play the call through
   speakers, not headphones.
 - One spoken language at a time. Use **Swap languages** when the other side talks.

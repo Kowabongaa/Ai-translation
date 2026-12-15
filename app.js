@@ -826,6 +826,15 @@ let liveLocalKey = "";
 let liveLocalGen = 0;
 let liveLocalBusy = false;
 let liveLocalNext = null;
+// "Predict": while someone is mid-sentence, guess how the sentence will go on.
+const LIVE_PREDICT_MIN = 12;        // characters heard before the first guess
+const LIVE_PREDICT_GAP = 1500;      // at most one guess request per this many ms
+let livePredictOn = true;
+try { livePredictOn = localStorage.getItem("tr_live_predict") !== "false"; } catch {}
+let livePredictBusy = false;
+let livePredictAt = 0;
+let livePredictLen = 0;
+let livePredictBackoffUntil = 0;
 // clip engine
 let liveStream = null;
 let liveChunkRecorder = null;
@@ -920,9 +929,68 @@ function scrollLiveFeed() {
   feed.scrollTop = feed.scrollHeight;
 }
 
+function setLiveGuess(text) {
+  $("liveGuessText").textContent = text || "";
+  $("liveNowGuess").classList.toggle("hidden", !text);
+}
+
 function setLiveNow(srcText, dstText) {
   $("liveNowSrc").textContent = srcText;
   $("liveNowDst").textContent = dstText || "";
+  setLiveGuess("");
+}
+
+// Ask Gemini where the unfinished sentence is probably heading. The answer is
+// shown as a labelled guess, separate from the translation of what was said.
+function maybePredict() {
+  if (!livePredictOn || !liveOn || livePaused || liveEngine !== "speech") return;
+  const heard = liveInterim.trim();
+  if (heard.length < LIVE_PREDICT_MIN || livePredictBusy) return;
+  const now = Date.now();
+  if (now - livePredictAt < LIVE_PREDICT_GAP) return;
+  if (Math.abs(heard.length - livePredictLen) < 8) return;
+  if (now < livePredictBackoffUntil || now < liveBackoffUntil) return;
+
+  const phrase = liveProvSeq;
+  livePredictBusy = true;
+  livePredictAt = now;
+  livePredictLen = heard.length;
+  const last = liveSegments[liveSegments.length - 1];
+  callTranslateApi({
+    mode: "predict",
+    text: heard.slice(0, 2000),
+    from: src.code,
+    to: dst.code,
+    tone,
+    context: last ? last.src.slice(-300) : ""
+  })
+    .then((data) => {
+      if (phrase !== liveProvSeq || !liveInterim.trim() || !livePredictOn) return; // the sentence already ended
+      if (!liveLocal && data.so_far) $("liveNowDst").textContent = data.so_far;
+      setLiveGuess(data.next || "");
+    })
+    .catch((err) => {
+      if (err && err.status === 429) {
+        livePredictBackoffUntil = Date.now() + LIVE_BACKOFF_MS * 2;
+        setLiveGuess("");
+      }
+    })
+    .finally(() => {
+      livePredictBusy = false;
+    });
+}
+
+function updatePredictButton() {
+  $("livePredict").textContent = livePredictOn ? "Predict: On" : "Predict: Off";
+  $("livePredict").classList.toggle("off", !livePredictOn);
+}
+
+function togglePredict() {
+  livePredictOn = !livePredictOn;
+  try { localStorage.setItem("tr_live_predict", String(livePredictOn)); } catch {}
+  if (!livePredictOn) setLiveGuess("");
+  livePredictLen = 0;
+  updatePredictButton();
 }
 
 function addLiveSegment(text, knownTranslation) {
@@ -1049,6 +1117,7 @@ function translateLiveSegment(seg) {
 function maybeTranslateInterim() {
   if (!liveOn || livePaused || liveEngine !== "speech") return;
   if (liveLocal) return; // the on-device translator already covers this, instantly
+  if (livePredictOn && Date.now() >= livePredictBackoffUntil) return; // Predict returns the translation so far too
   const heard = liveInterim.trim();
   if (heard.length < LIVE_PROVISIONAL_MIN) return;
   if (Date.now() - liveProvAt < LIVE_PROVISIONAL_GAP) return;
@@ -1103,6 +1172,8 @@ function startLiveSpeech() {
       if (event.results[i].isFinal) {
         liveProvSeq += 1; // drop any early translation of this phrase
         liveProvLen = 0;
+        livePredictLen = 0;
+        setLiveGuess("");
         addLiveSegment(piece);
       } else {
         interim += piece;
@@ -1112,6 +1183,7 @@ function startLiveSpeech() {
     if (interim) {
       $("liveNowSrc").textContent = interim;
       queueLiveDraft(interim);
+      maybePredict();
     } else {
       setLiveNow("Listening…", "");
     }
@@ -1322,6 +1394,7 @@ function openLive() {
   $("liveTimer").textContent = "00:00";
   $("livePause").textContent = "Pause";
   updateLiveLangs();
+  updatePredictButton();
   setLiveNow("Waiting for speech…", "");
   setLiveStatus("Starting…", "on");
   $("liveScreen").classList.remove("hidden");
@@ -1334,6 +1407,7 @@ function openLive() {
       $("liveTimer").textContent = formatTimer(liveSeconds);
     }
     maybeTranslateInterim();
+    maybePredict();
   }, 500);
   keepScreenOn();
   setupLiveLocal();
@@ -1408,6 +1482,7 @@ $("livePause").onclick = toggleLivePause;
 $("liveSwap").onclick = swapLiveLanguages;
 $("liveCopy").onclick = copyLiveTranscript;
 $("liveClear").onclick = clearLiveTranscript;
+$("livePredict").onclick = togglePredict;
 
 // Coming back to the tab: make sure the screen stays on again.
 document.addEventListener("visibilitychange", () => {
