@@ -10,6 +10,7 @@
 // model's allowance is used up.
 const MAIN_MODEL = process.env.GEMINI_MODEL || "gemini-3-flash-preview";
 const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-3.1-flash-lite";
+let mainBlockedUntil = 0;
 
 function geminiUrl(model) {
   return (
@@ -118,7 +119,10 @@ async function callGemini(apiKey, model, parts, withThinkingLevel, asJson) {
 async function askGemini(apiKey, parts, options) {
   const asJson = !(options && options.plainText);
   const live = Boolean(options && options.live);
-  const models = (live ? [LIVE_MODEL, MAIN_MODEL] : [MAIN_MODEL, LIVE_MODEL]).filter(
+  // While the main model is over its allowance, go straight to the other one
+  // instead of paying for a refused request every time.
+  const mainFirst = !live && Date.now() >= mainBlockedUntil;
+  const models = (mainFirst ? [MAIN_MODEL, LIVE_MODEL] : [LIVE_MODEL, MAIN_MODEL]).filter(
     (name, n, all) => all.indexOf(name) === n
   );
 
@@ -136,7 +140,11 @@ async function askGemini(apiKey, parts, options) {
 
     if (n === models.length - 1) break;
     if (response.status === 404) continue; // this key does not have that model
-    if (response.status === 429 && !live) continue; // allowance used up: the other model keeps Translate working
+    if (response.status === 429 && !live) {
+      // allowance used up: the other model keeps Translate working
+      if (models[n] === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
+      continue;
+    }
     break;
   }
 
