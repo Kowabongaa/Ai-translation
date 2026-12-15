@@ -65,6 +65,10 @@ sentences.
   line. It is a guess, not what was said, and it disappears when the sentence
   ends. It sends a Gemini request about every 1.5 seconds of speech, so it uses
   far more quota than the rest of the app. Turn it off to save quota.
+- **Replies** (on by default): when the other person stops talking, it suggests
+  three short things you could say back, in their language, with pronunciation
+  and the meaning in yours. Tap one to have the device say it aloud. One Gemini
+  request per pause in the conversation.
 - It hears the device microphone. For an online call, play the call through
   speakers, not headphones.
 - One spoken language at a time. Use **Swap languages** when the other side talks.

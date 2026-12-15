@@ -71,6 +71,10 @@ let committedTranscript = "";
 let liveSessionActive = false;
 let liveStartedAt = 0;
 let liveQuickEnds = 0;
+let finishingVoice = false;
+let voiceBaseText = "";             // what was in the box before this recording
+// Some browsers know a language under a second code. Tried when the first is refused.
+const SPEECH_ALT = { "zh-TW": "cmn-Hant-TW" };
 
 // MediaRecorder (Gemini Multimodal Audio Recording)
 let mediaRecorder = null;
@@ -362,6 +366,7 @@ async function switchToAudioRecorder(message) {
 // Mode 1: Continuous Live SpeechRecognition with automatic silence recovery
 function startContinuousSpeechRecognition() {
   const existing = $("input").value.trim();
+  voiceBaseText = existing;
   committedTranscript = existing ? existing + " " : "";
   liveSessionActive = true;
   liveQuickEnds = 0;
@@ -410,6 +415,10 @@ function startContinuousSpeechRecognition() {
     if (error === "audio-capture") {
       cleanupVoiceResources();
       toast("No microphone was found.");
+      return;
+    }
+    if (error === "language-not-supported" && SPEECH_ALT[recognition.lang]) {
+      recognition.lang = SPEECH_ALT[recognition.lang]; // onend restarts with the other code
       return;
     }
     // network, service-not-allowed, language-not-supported and similar:
@@ -525,14 +534,57 @@ function cancelVoiceRecording() {
   toast("Voice recording canceled");
 }
 
+// Stop Live Mic and wait for the browser to hand over the last words. Reading
+// the text straight after stop() can miss them, which looked like "no speech".
+function stopLiveRecognitionAndWait() {
+  return new Promise((resolve) => {
+    const rec = recognition;
+    liveSessionActive = false; // onend must not restart it
+    if (!rec || isPaused) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    rec.onend = finish;
+    try {
+      rec.stop();
+    } catch {
+      finish();
+    }
+    setTimeout(finish, 2000);
+  });
+}
+
 async function finishVoiceRecording() {
+  if (finishingVoice) return;
   if (liveSessionActive) {
+    finishingVoice = true;
+    const before = voiceBaseText;
+    $("voiceStatus").textContent = "Finishing...";
+    try {
+      await stopLiveRecognitionAndWait();
+    } finally {
+      finishingVoice = false;
+    }
     cleanupVoiceResources();
     const finalText = $("input").value.trim();
-    if (finalText && autoTranslateVoice) {
+    const heardSomething = finalText.length > before.length;
+    if (!heardSomething) {
+      // Live Mic returned nothing for this language: use Gemini's transcription next time.
+      voiceMode = "gemini-audio";
+      saveState();
+      render();
+      toast(`Nothing was recognised in ${src.name}. Switched to AI Audio: tap the mic and try again.`);
+      return;
+    }
+    if (autoTranslateVoice) {
       await runTranslation();
-    } else if (!finalText) {
-      toast("No speech detected");
     }
     return;
   }
@@ -835,6 +887,15 @@ let livePredictBusy = false;
 let livePredictAt = 0;
 let livePredictLen = 0;
 let livePredictBackoffUntil = 0;
+// "Replies": when the other person stops talking, suggest things you could say back.
+const LIVE_REPLY_WAIT = 1200;       // quiet time after a phrase before asking for suggestions
+let liveRepliesOn = true;
+try { liveRepliesOn = localStorage.getItem("tr_live_replies") !== "false"; } catch {}
+let liveReplyTimer = null;
+let liveReplyBusy = false;
+let liveReplySeq = 0;
+let liveReplyBackoffUntil = 0;
+let liveSpeakingReply = false;
 // clip engine
 let liveStream = null;
 let liveChunkRecorder = null;
@@ -856,6 +917,12 @@ function updateLiveLangs() {
 function setLiveBadge(text) {
   $("liveBadge").textContent = text;
   $("liveBadge").classList.toggle("hidden", !text);
+}
+
+// Chinese, Japanese, Korean and Thai pack far more meaning into each character,
+// so the "enough has been said" thresholds are scaled down for them.
+function liveScale(n) {
+  return ["zh-TW", "ja", "ko", "th"].includes(src.code) ? Math.max(2, Math.round(n / 3)) : n;
 }
 
 // ---- Instant drafts from the browser's own translator ---------------------
@@ -945,10 +1012,10 @@ function setLiveNow(srcText, dstText) {
 function maybePredict() {
   if (!livePredictOn || !liveOn || livePaused || liveEngine !== "speech") return;
   const heard = liveInterim.trim();
-  if (heard.length < LIVE_PREDICT_MIN || livePredictBusy) return;
+  if (heard.length < liveScale(LIVE_PREDICT_MIN) || livePredictBusy) return;
   const now = Date.now();
   if (now - livePredictAt < LIVE_PREDICT_GAP) return;
-  if (Math.abs(heard.length - livePredictLen) < 8) return;
+  if (Math.abs(heard.length - livePredictLen) < liveScale(8)) return;
   if (now < livePredictBackoffUntil || now < liveBackoffUntil) return;
 
   const phrase = liveProvSeq;
@@ -980,6 +1047,131 @@ function maybePredict() {
     });
 }
 
+// ---- Suggested replies ------------------------------------------------------
+function scheduleReplies() {
+  clearTimeout(liveReplyTimer);
+  if (!liveRepliesOn || !liveOn) return;
+  liveReplyTimer = setTimeout(requestReplies, LIVE_REPLY_WAIT);
+}
+
+function requestReplies() {
+  if (!liveRepliesOn || !liveOn || livePaused || liveReplyBusy || liveSpeakingReply) return;
+  if (liveInterim.trim()) return; // they are still talking: wait for the next pause
+  const now = Date.now();
+  if (now < liveReplyBackoffUntil || now < liveBackoffUntil) return;
+
+  const recent = liveSegments.filter((seg) => seg.from === src.code).slice(-4);
+  if (!recent.length || recent[recent.length - 1].mine) return;
+  const convo = recent.map((seg) => `${seg.mine ? "Me" : "Them"}: ${seg.src}`).join("\n").slice(-1500);
+
+  const seq = ++liveReplySeq;
+  const spokenLang = src;
+  liveReplyBusy = true;
+  $("liveReplies").classList.remove("hidden");
+  $("liveReplies").classList.add("loading");
+  callTranslateApi({ mode: "replies", text: convo, from: src.code, to: dst.code, tone })
+    .then((data) => {
+      if (seq !== liveReplySeq || !liveOn || !liveRepliesOn) return;
+      renderReplies(Array.isArray(data.replies) ? data.replies : [], spokenLang);
+    })
+    .catch((err) => {
+      if (err && err.status === 429) liveReplyBackoffUntil = Date.now() + LIVE_BACKOFF_MS * 2;
+    })
+    .finally(() => {
+      liveReplyBusy = false;
+      $("liveReplies").classList.remove("loading");
+      if (!$("liveReplyList").children.length) $("liveReplies").classList.add("hidden");
+    });
+}
+
+function renderReplies(replies, spokenLang) {
+  const list = $("liveReplyList");
+  list.textContent = "";
+  replies.slice(0, 3).forEach((reply) => {
+    const say = String((reply && reply.say) || "").trim();
+    if (!say) return;
+    const meaning = String(reply.meaning || "").trim();
+    const romanization = String(reply.romanization || "").trim();
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "live-reply";
+    const sayEl = document.createElement("span");
+    sayEl.className = "live-reply-say";
+    sayEl.textContent = say;
+    btn.append(sayEl);
+    if (romanization) {
+      const romEl = document.createElement("span");
+      romEl.className = "live-reply-rom";
+      romEl.textContent = romanization;
+      btn.append(romEl);
+    }
+    if (meaning) {
+      const meanEl = document.createElement("span");
+      meanEl.className = "live-reply-mean";
+      meanEl.textContent = meaning;
+      btn.append(meanEl);
+    }
+    btn.onclick = () => useReply(say, meaning, spokenLang, btn);
+    list.append(btn);
+  });
+  $("liveReplies").classList.toggle("hidden", !list.children.length);
+}
+
+// Tapping a suggestion says it out loud in their language and logs it as yours.
+function useReply(say, meaning, spokenLang, btn) {
+  if (liveSpeakingReply) return;
+  addLiveSegment(say, meaning || say, true);
+  btn.classList.add("used");
+
+  const canSpeak = "speechSynthesis" in window && typeof window.SpeechSynthesisUtterance === "function";
+  if (!canSpeak) return;
+
+  // Stop listening while the device talks, or it would transcribe its own voice.
+  liveSpeakingReply = true;
+  const wasListening = liveOn && !livePaused;
+  if (wasListening) stopLiveEngines();
+  setLiveStatus("Speaking your reply…", "paused");
+  let done = false;
+  const resume = () => {
+    if (done) return;
+    done = true;
+    liveSpeakingReply = false;
+    if (liveOn && !livePaused) {
+      setLiveNow("Waiting for speech…", "");
+      setLiveStatus("Starting…", "on");
+      startLiveEngine();
+    }
+  };
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(say);
+    u.lang = spokenLang.speech;
+    u.onend = resume;
+    u.onerror = resume;
+    window.speechSynthesis.speak(u);
+    setTimeout(resume, 12000); // never stay deaf if the voice fails silently
+  } catch {
+    resume();
+  }
+}
+
+function updateRepliesButton() {
+  $("liveRepliesBtn").textContent = liveRepliesOn ? "Replies: On" : "Replies: Off";
+  $("liveRepliesBtn").classList.toggle("off", !liveRepliesOn);
+}
+
+function toggleReplies() {
+  liveRepliesOn = !liveRepliesOn;
+  try { localStorage.setItem("tr_live_replies", String(liveRepliesOn)); } catch {}
+  if (!liveRepliesOn) {
+    clearTimeout(liveReplyTimer);
+    liveReplySeq += 1;
+    $("liveReplyList").textContent = "";
+    $("liveReplies").classList.add("hidden");
+  }
+  updateRepliesButton();
+}
+
 function updatePredictButton() {
   $("livePredict").textContent = livePredictOn ? "Predict: On" : "Predict: Off";
   $("livePredict").classList.toggle("off", !livePredictOn);
@@ -993,12 +1185,12 @@ function togglePredict() {
   updatePredictButton();
 }
 
-function addLiveSegment(text, knownTranslation) {
+function addLiveSegment(text, knownTranslation, mine) {
   const clean = String(text || "").trim();
   if (!clean) return;
 
   const el = document.createElement("div");
-  el.className = "live-seg";
+  el.className = mine ? "live-seg mine" : "live-seg";
   const dstEl = document.createElement("div");
   dstEl.className = "live-seg-dst pending";
   dstEl.textContent = "…";
@@ -1009,8 +1201,9 @@ function addLiveSegment(text, knownTranslation) {
   $("liveFeed").append(el);
   $("liveEmpty").classList.add("hidden");
 
-  const seg = { id: ++liveSegId, src: clean, dst: "", from: src.code, to: dst.code, el, dstEl, srcEl };
+  const seg = { id: ++liveSegId, src: clean, dst: "", from: src.code, to: dst.code, el, dstEl, srcEl, mine: Boolean(mine) };
   liveSegments.push(seg);
+  if (!mine) scheduleReplies();
 
   if (knownTranslation) {
     seg.dst = knownTranslation;
@@ -1119,9 +1312,9 @@ function maybeTranslateInterim() {
   if (liveLocal) return; // the on-device translator already covers this, instantly
   if (livePredictOn && Date.now() >= livePredictBackoffUntil) return; // Predict returns the translation so far too
   const heard = liveInterim.trim();
-  if (heard.length < LIVE_PROVISIONAL_MIN) return;
+  if (heard.length < liveScale(LIVE_PROVISIONAL_MIN)) return;
   if (Date.now() - liveProvAt < LIVE_PROVISIONAL_GAP) return;
-  if (heard.length - liveProvLen < 12) return;
+  if (heard.length - liveProvLen < liveScale(12)) return;
   if (liveInFlight >= LIVE_MAX_PARALLEL || livePending.length || Date.now() < liveBackoffUntil) return;
 
   const seq = ++liveProvSeq;
@@ -1205,6 +1398,10 @@ function startLiveSpeech() {
       livePaused = true;
       $("livePause").textContent = "Resume";
       setLiveStatus("No microphone was found.", "warn");
+      return;
+    }
+    if (error === "language-not-supported" && SPEECH_ALT[rec.lang]) {
+      rec.lang = SPEECH_ALT[rec.lang]; // try the browser's other code for this language; onend restarts it
       return;
     }
     // network, service-not-allowed, language-not-supported: no live speech here
@@ -1395,6 +1592,7 @@ function openLive() {
   $("livePause").textContent = "Pause";
   updateLiveLangs();
   updatePredictButton();
+  updateRepliesButton();
   setLiveNow("Waiting for speech…", "");
   setLiveStatus("Starting…", "on");
   $("liveScreen").classList.remove("hidden");
@@ -1419,6 +1617,10 @@ function closeLive() {
   livePaused = false;
   clearInterval(liveTimerId);
   clearTimeout(liveBackoffTimer);
+  clearTimeout(liveReplyTimer);
+  liveReplySeq += 1;
+  liveSpeakingReply = false;
+  try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch {}
   stopLiveEngines();
   if (liveWakeLock) {
     try { liveWakeLock.release(); } catch {}
@@ -1447,6 +1649,9 @@ function swapLiveLanguages() {
   saveState();
   render();
   updateLiveLangs();
+  liveReplySeq += 1;
+  $("liveReplyList").textContent = "";
+  $("liveReplies").classList.add("hidden");
   if (liveOn) setupLiveLocal();
   if (liveOn && !livePaused) {
     stopLiveEngines();
@@ -1457,7 +1662,7 @@ function swapLiveLanguages() {
 
 function copyLiveTranscript() {
   const text = liveSegments
-    .map((s) => `${s.src}\n→ ${s.dst || s.draft || "(not translated)"}`)
+    .map((s) => `${s.mine ? "Me: " : ""}${s.src}\n→ ${s.dst || s.draft || "(not translated)"}`)
     .join("\n\n");
   if (!text) {
     toast("Nothing to copy yet");
@@ -1473,6 +1678,9 @@ function clearLiveTranscript() {
   liveSegments.forEach((s) => s.el.remove());
   liveSegments = [];
   livePending = [];
+  liveReplySeq += 1;
+  $("liveReplyList").textContent = "";
+  $("liveReplies").classList.add("hidden");
   $("liveEmpty").classList.remove("hidden");
 }
 
@@ -1483,6 +1691,7 @@ $("liveSwap").onclick = swapLiveLanguages;
 $("liveCopy").onclick = copyLiveTranscript;
 $("liveClear").onclick = clearLiveTranscript;
 $("livePredict").onclick = togglePredict;
+$("liveRepliesBtn").onclick = toggleReplies;
 
 // Coming back to the tab: make sure the screen stays on again.
 document.addEventListener("visibilitychange", () => {

@@ -1226,3 +1226,95 @@ nav button.on::after {
   background: #f1f3f8;
   color: var(--muted);
 }
+
+/* suggested replies */
+.live-replies {
+  margin-top: 10px;
+}
+
+.live-replies.loading {
+  opacity: 0.6;
+}
+
+.live-replies-head {
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--navy);
+  margin-bottom: 6px;
+}
+
+.live-replies-head small {
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--muted);
+}
+
+.live-reply-list {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.live-reply {
+  flex: 1 0 200px;
+  max-width: 320px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  font: inherit;
+  padding: 10px 12px;
+  border-radius: 16px;
+  border: 1px solid #c9d8fb;
+  background: #fff;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.live-reply:hover {
+  border-color: var(--blue);
+}
+
+.live-reply.used {
+  background: var(--blue-soft);
+  border-color: var(--blue);
+}
+
+.live-reply-say {
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.live-reply-rom {
+  font-size: 13px;
+  color: var(--blue);
+  line-height: 1.3;
+}
+
+.live-reply-mean {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.3;
+}
+
+/* a reply you chose: shown on the other side of the feed */
+.live-seg.mine {
+  text-align: right;
+}
+
+.live-seg.mine .live-seg-dst {
+  color: var(--blue);
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.live-seg.mine .live-seg-src {
+  color: var(--navy);
+  font-size: 18px;
+  font-weight: 700;
+}
