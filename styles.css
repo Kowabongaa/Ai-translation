@@ -1339,3 +1339,37 @@ nav button.on::after {
   cursor: default;
   opacity: 1;
 }
+
+.live-meter {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.live-topic {
+  width: 100%;
+  font: inherit;
+  font-size: 14px;
+  color: var(--ink);
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+}
+
+.live-topic::placeholder {
+  color: #9aa3bb;
+}
+
+/* words Gemini corrected after the browser misheard them */
+.live-seg-src.fixed {
+  text-decoration: underline dotted #9aa3bb;
+  text-underline-offset: 3px;
+}
+
+.live-actions .v-btn.done {
+  margin-left: 0;
+}

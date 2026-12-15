@@ -39,7 +39,9 @@ vercel.com/new, add the same environment variable, and redeploy.
 ## Optional
 
 - `GEMINI_MODEL` - set this environment variable to switch models without
-  editing code. Default is `gemini-3-flash-preview`.
+  editing code. Default is `gemini-3.1-flash-lite`, chosen because its free
+  allowance is much larger than Flash's. If a model is not available to your key,
+  the app falls back to `gemini-3-flash-preview`.
 - `GEMINI_THINKING` - how much the model reasons before answering: `MINIMAL`
   (default, fastest), `LOW`, `MEDIUM` or `HIGH`.
 - Region: change `"regions"` in `vercel.json` if most users are not in East Asia.
@@ -60,15 +62,21 @@ sentences.
   second or two behind.
 - In other browsers it falls back to 6-second audio clips sent to Gemini, which
   runs several seconds behind.
-- **Predict** (on by default, button in Live mode): while someone is mid-sentence,
-  Gemini guesses how the sentence will continue and shows it on a yellow "Guess"
-  line. It is a guess, not what was said, and it disappears when the sentence
-  ends. It sends a Gemini request about every 1.5 seconds of speech, so it uses
-  far more quota than the rest of the app. Turn it off to save quota.
-- **Replies** (on by default): when the other person stops talking, it suggests
-  three short things you could say back, in their language, with pronunciation
-  and the meaning in yours. Tap one to have the device say it aloud. One Gemini
-  request per pause in the conversation.
+- **Gemini budget.** Live mode never sends more Gemini requests per minute than
+  the plan on the "Gemini:" button allows: Saver 6, Balanced 12, Fast 60. Finished
+  phrases are sent together, several per request. The counter next to the status
+  shows what has been used in the last minute. Use Fast only with billing on.
+- **Misheard words.** Gemini corrects what the browser misheard before it
+  translates; corrected lines get a dotted underline. Typing the meeting topic,
+  names and special terms into the box at the top helps it guess right.
+- **Suggest reply** (button): three short things you could say back, in their
+  language, with pronunciation and the meaning in yours. Tap one to have the
+  device say it. One Gemini request per tap. On the Fast plan suggestions also
+  appear by themselves when the other person pauses.
+- **Predict** (off by default): while someone is mid-sentence, Gemini guesses how
+  the sentence will continue and shows it on a yellow "Guess" line. It is a guess,
+  not what was said. At most one request every 3 seconds, and never more than half
+  of the plan's allowance.
 - It hears the device microphone. For an online call, play the call through
   speakers, not headphones.
 - One spoken language at a time. Use **Swap languages** when the other side talks.

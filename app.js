@@ -846,7 +846,6 @@ document.querySelectorAll("nav button").forEach((btn) => {
 // conversation as it happens. No button to press between sentences.
 // =========================================================================
 
-const LIVE_MAX_PARALLEL = 2;        // translations in flight at once
 const LIVE_BACKOFF_MS = 15000;      // wait after the translation limit is hit
 const LIVE_CHUNK_MS = 6000;         // clip length when the browser has no live speech
 const LIVE_SILENCE_LEVEL = 0.012;   // clips quieter than this are skipped
@@ -883,17 +882,15 @@ let liveLocalBusy = false;
 let liveLocalNext = null;
 // "Predict": while someone is mid-sentence, guess how the sentence will go on.
 const LIVE_PREDICT_MIN = 12;        // characters heard before the first guess
-const LIVE_PREDICT_GAP = 1500;      // at most one guess request per this many ms
-let livePredictOn = true;
-try { livePredictOn = localStorage.getItem("tr_live_predict") !== "false"; } catch {}
+const LIVE_PREDICT_GAP = 3000;      // at most one guess request per this many ms
+let livePredictOn = false;          // off unless switched on: it is the hungriest feature
+try { livePredictOn = localStorage.getItem("tr_live_predict") === "true"; } catch {}
 let livePredictBusy = false;
 let livePredictAt = 0;
 let livePredictLen = 0;
 let livePredictBackoffUntil = 0;
 // "Replies": when the other person stops talking, suggest things you could say back.
 const LIVE_REPLY_WAIT = 1200;       // quiet time after a phrase before asking for suggestions
-let liveRepliesOn = true;
-try { liveRepliesOn = localStorage.getItem("tr_live_replies") !== "false"; } catch {}
 let liveReplyTimer = null;
 let liveReplyBusy = false;
 let liveReplySeq = 0;
@@ -907,6 +904,74 @@ let liveAudioStarted = false;
 let liveResultCount = 0;
 let liveLoudest = 0;
 let liveMicPermission = "unknown";  // "granted" | "prompt" | "denied" | "unknown"
+
+// ---- Gemini budget ----------------------------------------------------------
+// Every Gemini request in Live mode passes through this limiter, so a meeting
+// cannot burn through the key's per-minute allowance. Finished phrases are sent
+// in batches (one request for several phrases) instead of one request each.
+const LIVE_PLANS = {
+  saver: { label: "Saver", perMinute: 6, batchEvery: 10000 },
+  balanced: { label: "Balanced", perMinute: 12, batchEvery: 5000 },
+  fast: { label: "Fast", perMinute: 60, batchEvery: 700 }
+};
+let livePlanKey = "saver";
+let livePlanChosen = false;         // the user picked a plan themselves
+try {
+  const savedPlan = localStorage.getItem("tr_live_plan");
+  if (LIVE_PLANS[savedPlan]) {
+    livePlanKey = savedPlan;
+    livePlanChosen = true;
+  }
+} catch {}
+let liveSpent = [];                 // times of the Gemini requests made in the last minute
+let liveLastBatchAt = 0;
+let liveTopic = "";
+try { liveTopic = (localStorage.getItem("tr_live_topic") || "").slice(0, 200); } catch {}
+
+function livePlan() {
+  return LIVE_PLANS[livePlanKey];
+}
+
+function liveSpentThisMinute() {
+  const cutoff = Date.now() - 60000;
+  liveSpent = liveSpent.filter((t) => t > cutoff);
+  return liveSpent.length;
+}
+
+// share < 1 keeps part of the allowance free for finished phrases
+function liveCanSpend(share) {
+  return liveSpentThisMinute() < Math.floor(livePlan().perMinute * (share || 1));
+}
+
+function updateLiveMeter() {
+  $("liveMeter").textContent = `Gemini ${liveSpentThisMinute()}/${livePlan().perMinute} per min`;
+}
+
+function liveSpend() {
+  liveSpent.push(Date.now());
+  updateLiveMeter();
+}
+
+function updatePlanButton() {
+  $("livePlanBtn").textContent = `Gemini: ${livePlan().label}`;
+  updateLiveMeter();
+}
+
+function cyclePlan() {
+  const order = ["saver", "balanced", "fast"];
+  livePlanKey = order[(order.indexOf(livePlanKey) + 1) % order.length];
+  livePlanChosen = true;
+  try { localStorage.setItem("tr_live_plan", livePlanKey); } catch {}
+  updatePlanButton();
+  toast(
+    livePlanKey === "saver"
+      ? "Saver: at most 6 Gemini requests a minute"
+      : livePlanKey === "balanced"
+        ? "Balanced: at most 12 Gemini requests a minute"
+        : "Fast: up to 60 a minute, for a key with billing on"
+  );
+  pumpLive();
+}
 
 // While the browser is still asking for microphone permission nothing can be
 // heard, so the watchdog must not count that time.
@@ -943,8 +1008,8 @@ function updateLiveLangs() {
 
 function listeningText() {
   return liveEngine === "chunks"
-    ? `Listening for ${src.name} (AI Audio, a few seconds behind)`
-    : `Listening for ${src.name} — translating as people speak`;
+    ? `Listening for ${src.name} (AI Audio)`
+    : `Listening for ${src.name}`;
 }
 
 function setLiveHint(text, clickable) {
@@ -996,6 +1061,10 @@ async function setupLiveLocal() {
   liveLocal = null;
   liveLocalKey = "";
   setLiveBadge("");
+  if (!livePlanChosen) {
+    livePlanKey = "balanced"; // without instant drafts, Gemini is the only translation: go a bit faster
+    updatePlanButton();
+  }
   if (!("Translator" in self)) return;
 
   const options = {
@@ -1023,6 +1092,10 @@ async function setupLiveLocal() {
     liveLocal = translator;
     liveLocalKey = key;
     setLiveBadge("Instant");
+    if (!livePlanChosen) {
+      livePlanKey = "saver"; // drafts are instant and free, so Gemini can go slowly
+      updatePlanButton();
+    }
   } catch {
     if (gen === liveLocalGen) setLiveBadge("");
   }
@@ -1077,11 +1150,13 @@ function maybePredict() {
   if (now - livePredictAt < LIVE_PREDICT_GAP) return;
   if (Math.abs(heard.length - livePredictLen) < liveScale(8)) return;
   if (now < livePredictBackoffUntil || now < liveBackoffUntil) return;
+  if (!liveCanSpend(0.5)) return; // never use more than half the allowance on guesses
 
   const phrase = liveProvSeq;
   livePredictBusy = true;
   livePredictAt = now;
   livePredictLen = heard.length;
+  liveSpend();
   const last = liveSegments[liveSegments.length - 1];
   callTranslateApi({
     mode: "predict",
@@ -1089,6 +1164,7 @@ function maybePredict() {
     from: src.code,
     to: dst.code,
     tone,
+    topic: liveTopic,
     context: last ? last.src.slice(-300) : ""
   })
     .then((data) => {
@@ -1110,35 +1186,50 @@ function maybePredict() {
 // ---- Suggested replies ------------------------------------------------------
 function scheduleReplies() {
   clearTimeout(liveReplyTimer);
-  if (!liveRepliesOn || !liveOn) return;
-  liveReplyTimer = setTimeout(requestReplies, LIVE_REPLY_WAIT);
+  if (livePlanKey !== "fast" || !liveOn) return; // automatic suggestions only when quota is plentiful
+  liveReplyTimer = setTimeout(() => requestReplies(false), LIVE_REPLY_WAIT);
 }
 
-function requestReplies() {
-  if (!liveRepliesOn || !liveOn || livePaused || liveReplyBusy || liveSpeakingReply) return;
-  if (liveInterim.trim()) return; // they are still talking: wait for the next pause
+function requestReplies(manual) {
+  if (!liveOn || liveReplyBusy || liveSpeakingReply) return;
+  if (!manual && (livePaused || liveInterim.trim())) return; // they are still talking: wait for the next pause
   const now = Date.now();
-  if (now < liveReplyBackoffUntil || now < liveBackoffUntil) return;
+  if (now < liveReplyBackoffUntil || now < liveBackoffUntil) {
+    if (manual) toast("Gemini's limit was just hit. Try again in a moment.");
+    return;
+  }
+  if (!manual && !liveCanSpend(0.7)) return;
 
   const recent = liveSegments.filter((seg) => seg.from === src.code).slice(-4);
-  if (!recent.length || recent[recent.length - 1].mine) return;
+  if (!recent.length || (!manual && recent[recent.length - 1].mine)) {
+    if (manual) toast("Nothing to reply to yet");
+    return;
+  }
   const convo = recent.map((seg) => `${seg.mine ? "Me" : "Them"}: ${seg.src}`).join("\n").slice(-1500);
 
   const seq = ++liveReplySeq;
   const spokenLang = src;
   liveReplyBusy = true;
+  liveSpend();
   $("liveReplies").classList.remove("hidden");
   $("liveReplies").classList.add("loading");
-  callTranslateApi({ mode: "replies", text: convo, from: src.code, to: dst.code, tone })
+  $("liveRepliesBtn").disabled = true;
+  callTranslateApi({ mode: "replies", text: convo, from: src.code, to: dst.code, tone, topic: liveTopic })
     .then((data) => {
-      if (seq !== liveReplySeq || !liveOn || !liveRepliesOn) return;
+      if (seq !== liveReplySeq || !liveOn) return;
       renderReplies(Array.isArray(data.replies) ? data.replies : [], spokenLang);
     })
     .catch((err) => {
-      if (err && err.status === 429) liveReplyBackoffUntil = Date.now() + LIVE_BACKOFF_MS * 2;
+      if (err && err.status === 429) {
+        liveReplyBackoffUntil = Date.now() + LIVE_BACKOFF_MS * 2;
+        if (manual) toast("Gemini's limit was hit. Try again in a moment.");
+      } else if (manual) {
+        toast("Could not get suggestions. Try again.");
+      }
     })
     .finally(() => {
       liveReplyBusy = false;
+      $("liveRepliesBtn").disabled = false;
       $("liveReplies").classList.remove("loading");
       if (!$("liveReplyList").children.length) $("liveReplies").classList.add("hidden");
     });
@@ -1215,23 +1306,6 @@ function useReply(say, meaning, spokenLang, btn) {
   }
 }
 
-function updateRepliesButton() {
-  $("liveRepliesBtn").textContent = liveRepliesOn ? "Replies: On" : "Replies: Off";
-  $("liveRepliesBtn").classList.toggle("off", !liveRepliesOn);
-}
-
-function toggleReplies() {
-  liveRepliesOn = !liveRepliesOn;
-  try { localStorage.setItem("tr_live_replies", String(liveRepliesOn)); } catch {}
-  if (!liveRepliesOn) {
-    clearTimeout(liveReplyTimer);
-    liveReplySeq += 1;
-    $("liveReplyList").textContent = "";
-    $("liveReplies").classList.add("hidden");
-  }
-  updateRepliesButton();
-}
-
 function updatePredictButton() {
   $("livePredict").textContent = livePredictOn ? "Predict: On" : "Predict: Off";
   $("livePredict").classList.toggle("off", !livePredictOn);
@@ -1287,54 +1361,58 @@ function addLiveSegment(text, knownTranslation, mine) {
   scrollLiveFeed();
 }
 
+// Send the waiting phrases to Gemini together: one request for several phrases.
 function pumpLive() {
-  if (!livePending.length) return;
-  const wait = liveBackoffUntil - Date.now();
+  clearTimeout(liveBackoffTimer);
+  if (!livePending.length || liveInFlight) return;
+  const now = Date.now();
+  const waits = [liveBackoffUntil - now, liveLastBatchAt + livePlan().batchEvery - now];
+  if (!liveCanSpend() && liveSpent.length) waits.push(liveSpent[0] + 60000 - now);
+  const wait = Math.max(...waits);
   if (wait > 0) {
-    clearTimeout(liveBackoffTimer);
-    liveBackoffTimer = setTimeout(pumpLive, wait + 50);
+    liveBackoffTimer = setTimeout(pumpLive, wait + 40);
     return;
   }
 
-  while (liveInFlight < LIVE_MAX_PARALLEL && livePending.length) {
-    // Falling behind: fold the waiting phrases into one request to catch up.
-    if (livePending.length > 2) {
-      const first = livePending[0];
-      const rest = livePending.slice(1).filter((s) => s.from === first.from && s.to === first.to);
-      if (rest.length) {
-        const drafts = [first, ...rest].map((s) => s.draft).filter(Boolean);
-        first.src = [first.src, ...rest.map((s) => s.src)].join(" ");
-        first.srcEl.textContent = first.src;
-        if (drafts.length) {
-          first.draft = drafts.join(" ");
-          first.dstEl.textContent = first.draft;
-        }
-        rest.forEach((s) => s.el.remove());
-        liveSegments = liveSegments.filter((s) => !rest.includes(s));
-        livePending = livePending.filter((s) => !rest.includes(s));
-      }
-    }
-    translateLiveSegment(livePending.shift());
-  }
+  const first = livePending[0];
+  const batch = livePending.filter((seg) => seg.from === first.from && seg.to === first.to).slice(0, 8);
+  livePending = livePending.filter((seg) => !batch.includes(seg));
+  translateLiveBatch(batch);
 }
 
-function translateLiveSegment(seg) {
-  liveInFlight += 1;
-  const index = liveSegments.indexOf(seg);
+function translateLiveBatch(batch) {
+  liveInFlight = 1;
+  liveLastBatchAt = Date.now();
+  liveSpend();
+  const index = liveSegments.indexOf(batch[0]);
   const previous = index > 0 ? liveSegments[index - 1] : null;
 
   callTranslateApi({
     mode: "live",
-    text: seg.src.slice(0, 2000),
-    from: seg.from,
-    to: seg.to,
+    texts: batch.map((seg) => seg.src.slice(0, 1000)),
+    from: batch[0].from,
+    to: batch[0].to,
     tone,
-    context: previous && previous.from === seg.from ? previous.src.slice(-300) : ""
+    topic: liveTopic,
+    context: previous && previous.from === batch[0].from ? previous.src.slice(-300) : ""
   })
     .then((data) => {
-      seg.dst = data.translation || "";
-      seg.dstEl.textContent = seg.dst || seg.draft || "(no translation)";
-      seg.dstEl.classList.remove("pending", "failed", "draft");
+      const items = Array.isArray(data.items) ? data.items : [];
+      batch.forEach((seg, n) => {
+        const item = items[n] || {};
+        const translation = String(item.translation || "").trim();
+        const heard = String(item.heard || "").trim();
+        if (heard && heard !== seg.src) {
+          // Gemini worked out what was really said: show the corrected words.
+          seg.src = heard;
+          seg.srcEl.textContent = heard;
+          seg.srcEl.classList.add("fixed");
+        }
+        seg.dst = translation;
+        seg.dstEl.textContent = translation || seg.draft || "(no translation)";
+        seg.dstEl.classList.remove("pending", "failed");
+        if (translation) seg.dstEl.classList.remove("draft");
+      });
       if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
         setLiveStatus(listeningText(), "on");
       }
@@ -1343,7 +1421,7 @@ function translateLiveSegment(seg) {
       if (err && err.status === 429) {
         // Out of quota for the moment: keep the words, try again shortly.
         liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
-        livePending.push(seg);
+        livePending.push(...batch);
         livePending.sort((a, b) => a.id - b.id); // keep phrases in spoken order
         setLiveStatus(
           liveLocal
@@ -1353,13 +1431,15 @@ function translateLiveSegment(seg) {
         );
         return;
       }
-      if (seg.draft) return; // keep the instant translation on screen
-      seg.dstEl.textContent = (err && err.message) || "Translation failed";
-      seg.dstEl.classList.remove("pending");
-      seg.dstEl.classList.add("failed");
+      batch.forEach((seg) => {
+        if (seg.draft) return; // keep the instant translation on screen
+        seg.dstEl.textContent = (err && err.message) || "Translation failed";
+        seg.dstEl.classList.remove("pending");
+        seg.dstEl.classList.add("failed");
+      });
     })
     .finally(() => {
-      liveInFlight -= 1;
+      liveInFlight = 0;
       scrollLiveFeed();
       pumpLive();
     });
@@ -1373,13 +1453,15 @@ function maybeTranslateInterim() {
   if (livePredictOn && Date.now() >= livePredictBackoffUntil) return; // Predict returns the translation so far too
   const heard = liveInterim.trim();
   if (heard.length < liveScale(LIVE_PROVISIONAL_MIN)) return;
-  if (Date.now() - liveProvAt < LIVE_PROVISIONAL_GAP) return;
+  if (Date.now() - liveProvAt < Math.max(LIVE_PROVISIONAL_GAP, livePlan().batchEvery / 2)) return;
   if (heard.length - liveProvLen < liveScale(12)) return;
-  if (liveInFlight >= LIVE_MAX_PARALLEL || livePending.length || Date.now() < liveBackoffUntil) return;
+  if (liveInFlight || livePending.length || Date.now() < liveBackoffUntil) return;
+  if (!liveCanSpend(0.5)) return;
 
   const seq = ++liveProvSeq;
   liveProvAt = Date.now();
   liveProvLen = heard.length;
+  liveSpend();
   const last = liveSegments[liveSegments.length - 1];
   callTranslateApi({
     mode: "live",
@@ -1589,12 +1671,13 @@ function recordLiveChunk() {
   recorder.start();
   liveChunkTimer = setTimeout(() => {
     if (recorder.state !== "inactive") recorder.stop();
-  }, LIVE_CHUNK_MS);
+  }, Math.max(LIVE_CHUNK_MS, Math.ceil(60000 / livePlan().perMinute)));
 }
 
 async function sendLiveChunk(blob) {
-  if (Date.now() < liveBackoffUntil || liveChunkQueue >= 3) return; // too far behind: skip this clip
+  if (Date.now() < liveBackoffUntil || liveChunkQueue >= 3 || !liveCanSpend()) return; // too far behind: skip this clip
   liveChunkQueue += 1;
+  liveSpend();
   const from = src;
   const to = dst;
   try {
@@ -1674,7 +1757,8 @@ function openLive() {
   $("livePause").textContent = "Pause";
   updateLiveLangs();
   updatePredictButton();
-  updateRepliesButton();
+  updatePlanButton();
+  $("liveTopic").value = liveTopic;
   setLiveNow("Waiting for speech…", "");
   setLiveStatus("Starting…", "on");
   $("liveScreen").classList.remove("hidden");
@@ -1689,6 +1773,7 @@ function openLive() {
     maybeTranslateInterim();
     maybePredict();
     liveWatchdog();
+    if (half % 4 === 0) updateLiveMeter();
   }, 500);
   keepScreenOn();
   watchMicPermission();
@@ -1776,7 +1861,12 @@ $("liveSwap").onclick = swapLiveLanguages;
 $("liveCopy").onclick = copyLiveTranscript;
 $("liveClear").onclick = clearLiveTranscript;
 $("livePredict").onclick = togglePredict;
-$("liveRepliesBtn").onclick = toggleReplies;
+$("liveRepliesBtn").onclick = () => requestReplies(true);
+$("livePlanBtn").onclick = cyclePlan;
+$("liveTopic").addEventListener("input", () => {
+  liveTopic = $("liveTopic").value.trim().slice(0, 200);
+  try { localStorage.setItem("tr_live_topic", liveTopic); } catch {}
+});
 $("liveHint").onclick = () => {
   setLiveHint("");
   if (liveOn && !livePaused && liveEngine === "speech") switchLiveToChunks();
