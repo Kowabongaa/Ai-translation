@@ -68,6 +68,16 @@ sentences.
   the plan on the "Gemini:" button allows: Saver 6, Balanced 12, Fast 60. Finished
   phrases are sent together, several per request. The counter next to the status
   shows what has been used in the last minute. Use Fast only with billing on.
+- **Two-way** (on by default): speak either of the two languages and it
+  translates into the other, with no swapping. Lines spoken in the right-hand
+  language appear on the right. A browser's speech recognition can only listen for
+  one language at a time, so in this mode each spoken phrase is sent to Gemini as
+  audio and Gemini works out the language. That means one Gemini request per
+  phrase, a delay of a few seconds, and no instant on-device drafts. Turn it off
+  for one-way listening with instant drafts; it is off whenever Gemini is off.
+- **Hear it.** Tap any line in the feed to have the device say its translation.
+- **Main screen.** The Translate button and the AI Audio mic also work in both
+  directions: type or say either language and the pair flips by itself.
 - **No Gemini at all.** Tap the "Gemini:" button until it says Off. Speech is
   recognised by the browser and translated by Chrome's built-in translator on the
   device, so nothing is sent to Gemini and there is no limit. It needs Chrome on

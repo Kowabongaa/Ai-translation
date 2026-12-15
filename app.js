@@ -123,16 +123,18 @@ async function translateWithGemini(text, fromLang, toLang) {
     text,
     from: fromLang.code,
     to: toLang.code,
-    tone
+    tone,
+    auto: true
   });
   return {
     translation: data.translation || "",
-    note: data.note || ""
+    note: data.note || "",
+    language: data.language || ""
   };
 }
 
 // Gemini Multimodal Audio Transcription + Translation (via the server function)
-async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang, live) {
+async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang, live, auto) {
   if (audioBlob.size > MAX_AUDIO_BYTES) {
     throw new Error("Recording is too long for AI Audio. Try a shorter clip, or use Live Mic.");
   }
@@ -151,7 +153,8 @@ async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang, live) {
     from: fromLang.code,
     to: toLang.code,
     tone,
-    live: Boolean(live)
+    live: Boolean(live),
+    auto: Boolean(auto)
   });
 }
 
@@ -265,6 +268,30 @@ function addHistory(s, d) {
   render();
 }
 
+// The two chosen languages work in both directions: if what was typed or said
+// turns out to be in the right-hand language, the pair is flipped.
+function flipLanguagesIfNeeded(detectedCode) {
+  if (detectedCode && detectedCode === dst.code && detectedCode !== src.code) {
+    [src, dst] = [dst, src];
+    saveState();
+    render();
+    return true;
+  }
+  return false;
+}
+
+// Without Gemini, tell the two languages apart by their writing system
+// (works when one of them is Chinese, Japanese, Korean or Thai and the other is not).
+function guessLanguageByScript(text) {
+  const dense = (lang) => ["zh-TW", "ja", "ko", "th"].includes(lang.code);
+  if (dense(src) === dense(dst)) return "";
+  const letters = String(text).replace(/[\s\d\p{P}\p{S}]/gu, "");
+  if (!letters) return "";
+  const nonLatin = (letters.match(/[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g) || []).length;
+  const isDense = nonLatin / letters.length >= 0.3;
+  return (isDense ? [src, dst].find(dense) : [src, dst].find((l) => !dense(l))).code;
+}
+
 // Translate with the browser's own translator (Chrome on a computer). It runs on
 // the device: no API key, no request limit. Returns null when it is not available.
 async function translateOnDevice(text, fromLang, toLang) {
@@ -305,6 +332,7 @@ async function runTranslation() {
   try {
     let res = null;
     if (engine === "device") {
+      flipLanguagesIfNeeded(guessLanguageByScript(text));
       const local = await translateOnDevice(text, src, dst);
       if (local === null) {
         throw new Error("On-device translation isn't available in this browser for these languages (it needs Chrome on a computer). Switch the engine to Gemini in Settings.");
@@ -313,8 +341,10 @@ async function runTranslation() {
     } else {
       try {
         res = await translateWithGemini(text, src, dst);
+        flipLanguagesIfNeeded(res.language);
       } catch (geminiError) {
         // Gemini's allowance is used up: translate on the device instead of failing.
+        if (geminiError && geminiError.status === 429) flipLanguagesIfNeeded(guessLanguageByScript(text));
         const local = geminiError && geminiError.status === 429 ? await translateOnDevice(text, src, dst) : null;
         if (local === null) throw geminiError;
         res = { translation: local, note: "Gemini's limit is reached, so this was translated on your device." };
@@ -660,7 +690,8 @@ async function finishVoiceRecording() {
     $("r1Text").classList.add("placeholder");
 
     try {
-      const res = await transcribeAndTranslateAudio(audioBlob, src, dst);
+      const res = await transcribeAndTranslateAudio(audioBlob, src, dst, false, true);
+      flipLanguagesIfNeeded(res.language);
       $("input").value = res.transcript || "";
       updateClearButton();
       $("r1Text").textContent = res.translation || "";
@@ -972,6 +1003,20 @@ try {
   }
 } catch {}
 let liveSpent = [];                 // times of the Gemini requests made in the last minute
+// "Two-way": listen for either language and translate into the other, with no
+// swapping. A browser's speech recognition handles one language at a time, so
+// this mode sends each spoken phrase to Gemini as audio, and Gemini works out
+// which of the two languages it was.
+let liveTwoWay = true;
+try { liveTwoWay = localStorage.getItem("tr_live_twoway") !== "false"; } catch {}
+const LIVE_PAUSE_MS = 700;          // this much quiet ends a phrase
+const LIVE_CLIP_MAX_MS = 15000;     // longest phrase sent in one piece
+let liveLevelNow = 0;
+let liveVadTimer = null;
+
+function twoWayActive() {
+  return liveTwoWay && livePlanKey !== "off";
+}
 let liveLastBatchAt = 0;
 let liveTopic = "";
 try { liveTopic = (localStorage.getItem("tr_live_topic") || "").slice(0, 200); } catch {}
@@ -1033,11 +1078,24 @@ function updatePlanButton() {
   updateLiveMeter();
 }
 
+function wantsClipEngine() {
+  return twoWayActive() || !(SpeechRecognition && !liveSpeechBroken);
+}
+
+function restartLiveEngine() {
+  if (!liveOn || livePaused || liveSpeakingReply) return;
+  stopLiveEngines();
+  setLiveNow("Waiting for speech…", "");
+  setLiveStatus("Starting…", "on");
+  startLiveEngine();
+}
+
 function setPlan(key) {
   livePlanKey = key;
   livePlanChosen = true;
   try { localStorage.setItem("tr_live_plan", livePlanKey); } catch {}
   updatePlanButton();
+  updateTwoWayButton();
   if (key === "off") {
     // Nothing more goes to Gemini: what the device translated is the translation.
     clearTimeout(liveBackoffTimer);
@@ -1049,6 +1107,32 @@ function setPlan(key) {
     if (liveHintAction === "gemini-on") setLiveHint("");
     pumpLive();
   }
+  if (liveOn && !livePaused && (liveEngine === "chunks") !== wantsClipEngine()) restartLiveEngine();
+}
+
+function updateTwoWayButton() {
+  const on = twoWayActive();
+  $("liveTwoWayBtn").textContent = on ? "Two-way: On" : "Two-way: Off";
+  $("liveTwoWayBtn").classList.toggle("off", !on);
+  $("liveSwap").classList.toggle("hidden", on); // nothing to swap when it listens for both
+  updateLiveLangs();
+}
+
+function toggleTwoWay() {
+  if (!liveTwoWay && livePlanKey === "off") {
+    toast("Two-way needs Gemini. Tap the Gemini button to switch it on.");
+    return;
+  }
+  if (liveTwoWay && livePlanKey === "off") {
+    toast("Two-way is waiting for Gemini. Tap the Gemini button to switch it on.");
+    return;
+  }
+  liveTwoWay = !liveTwoWay;
+  try { localStorage.setItem("tr_live_twoway", String(liveTwoWay)); } catch {}
+  updateTwoWayButton();
+  toast(liveTwoWay ? `Two-way: speak ${src.name} or ${dst.name}` : `One-way: listening for ${src.name} only`);
+  if ((liveEngine === "chunks") !== wantsClipEngine()) restartLiveEngine();
+  else if (liveOn && !livePaused) setLiveStatus(listeningText(), "on");
 }
 
 function cyclePlan() {
@@ -1110,13 +1194,12 @@ function setLiveStatus(text, state) {
 }
 
 function updateLiveLangs() {
-  $("liveLangs").textContent = `${src.name} → ${dst.name}`;
+  $("liveLangs").textContent = twoWayActive() ? `${src.name} ⇄ ${dst.name}` : `${src.name} → ${dst.name}`;
 }
 
 function listeningText() {
-  return liveEngine === "chunks"
-    ? `Listening for ${src.name} (AI Audio)`
-    : `Listening for ${src.name}`;
+  if (liveEngine === "chunks" && twoWayActive()) return `Listening for ${src.name} or ${dst.name}`;
+  return liveEngine === "chunks" ? `Listening for ${src.name} (AI Audio)` : `Listening for ${src.name}`;
 }
 
 let liveHintAction = "";
@@ -1218,7 +1301,7 @@ async function setupLiveLocal() {
     liveLocalState = "ready";
     setLiveBadge("Instant");
     if (!livePlanChosen) {
-      livePlanKey = "saver"; // drafts are instant and free, so Gemini can go slowly
+      livePlanKey = liveTwoWay ? "balanced" : "saver"; // one-way has free instant drafts, so Gemini can go slowly
       updatePlanButton();
     }
     checkGeminiOff();
@@ -1334,7 +1417,7 @@ function requestReplies(manual) {
   }
   if (!manual && !liveCanSpend(0.7)) return;
 
-  const recent = liveSegments.filter((seg) => seg.from === src.code).slice(-4);
+  const recent = (twoWayActive() ? liveSegments : liveSegments.filter((seg) => seg.from === src.code)).slice(-4);
   if (!recent.length || (!manual && recent[recent.length - 1].mine)) {
     if (manual) toast("Nothing to reply to yet");
     return;
@@ -1402,20 +1485,14 @@ function renderReplies(replies, spokenLang) {
   $("liveReplies").classList.toggle("hidden", !list.children.length);
 }
 
-// Tapping a suggestion says it out loud in their language and logs it as yours.
-function useReply(say, meaning, spokenLang, btn) {
-  if (liveSpeakingReply) return;
-  addLiveSegment(say, meaning || say, true);
-  btn.classList.add("used");
-
+// Say something out loud. Listening stops while the device talks, or it would
+// hear and transcribe its own voice.
+function speakAloud(text, langObj, statusText) {
   const canSpeak = "speechSynthesis" in window && typeof window.SpeechSynthesisUtterance === "function";
-  if (!canSpeak) return;
-
-  // Stop listening while the device talks, or it would transcribe its own voice.
+  if (!canSpeak || liveSpeakingReply || !text) return;
   liveSpeakingReply = true;
-  const wasListening = liveOn && !livePaused;
-  if (wasListening) stopLiveEngines();
-  setLiveStatus("Speaking your reply…", "paused");
+  if (liveOn && !livePaused) stopLiveEngines();
+  setLiveStatus(statusText, "paused");
   let done = false;
   const resume = () => {
     if (done) return;
@@ -1429,15 +1506,34 @@ function useReply(say, meaning, spokenLang, btn) {
   };
   try {
     window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(say);
-    u.lang = spokenLang.speech;
+    const u = new SpeechSynthesisUtterance(String(text).slice(0, 600));
+    u.lang = langObj.speech;
     u.onend = resume;
     u.onerror = resume;
     window.speechSynthesis.speak(u);
-    setTimeout(resume, 12000); // never stay deaf if the voice fails silently
+    setTimeout(resume, 15000); // never stay deaf if the voice fails silently
   } catch {
     resume();
   }
+}
+
+// Tapping a suggestion says it out loud in their language and logs it as yours.
+function useReply(say, meaning, spokenLang, btn) {
+  if (liveSpeakingReply) return;
+  addLiveSegment(say, meaning || say, true);
+  btn.classList.add("used");
+  speakAloud(say, spokenLang, "Speaking your reply…");
+}
+
+// Tapping a line in the feed plays its translation, so the other person can hear it.
+function speakSegment(seg) {
+  const words = seg.dst || seg.draft;
+  const lang = byCodeOrNull(seg.to);
+  if (words && lang) speakAloud(words, lang, "Speaking the translation…");
+}
+
+function byCodeOrNull(code) {
+  return LANGUAGES.find((l) => l.code === code) || null;
 }
 
 function updatePredictButton() {
@@ -1475,6 +1571,7 @@ function addLiveSegment(text, knownTranslation, mine) {
 
   const seg = { id: ++liveSegId, src: clean, dst: "", from: src.code, to: dst.code, el, dstEl, srcEl, mine: Boolean(mine) };
   liveSegments.push(seg);
+  el.onclick = () => speakSegment(seg);
   if (!mine) scheduleReplies();
 
   if (knownTranslation) {
@@ -1778,6 +1875,7 @@ async function startLiveChunks() {
       let sum = 0;
       for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
       const level = Math.sqrt(sum / samples.length);
+      liveLevelNow = level;
       liveChunkPeak = Math.max(liveChunkPeak, level);
       liveLoudest = Math.max(liveLoudest, level);
       if (level >= LIVE_SILENCE_LEVEL && !$("liveHint").classList.contains("hidden") && $("liveHint").disabled) setLiveHint("");
@@ -1814,9 +1912,50 @@ function recordLiveChunk() {
     if (liveOn && blob.size > 1500 && loudEnough) sendLiveChunk(blob);
   };
   recorder.start();
-  liveChunkTimer = setTimeout(() => {
+  const startedAt = Date.now();
+  const stop = () => {
     if (recorder.state !== "inactive") recorder.stop();
-  }, Math.max(LIVE_CHUNK_MS, Math.ceil(60000 / livePlan().perMinute)));
+  };
+
+  clearTimeout(liveChunkTimer);
+  clearInterval(liveVadTimer);
+  if (!liveAudioCtx) {
+    // No loudness reading: fall back to fixed-length clips.
+    liveChunkTimer = setTimeout(stop, Math.max(LIVE_CHUNK_MS, Math.ceil(60000 / livePlan().perMinute)));
+    return;
+  }
+
+  // Follow the voice: a clip ends when the speaker pauses, so each request holds
+  // one whole phrase and words are not cut in half.
+  let loudTicks = 0;
+  let speechAt = 0;
+  let lastLoudAt = 0;
+  liveVadTimer = setInterval(() => {
+    if (recorder !== liveChunkRecorder || recorder.state === "inactive") {
+      clearInterval(liveVadTimer);
+      return;
+    }
+    const now = Date.now();
+    if (liveLevelNow >= LIVE_SILENCE_LEVEL) {
+      loudTicks += 1;
+      lastLoudAt = now;
+      if (!speechAt && loudTicks >= 2) {
+        speechAt = now;
+        if (!liveInterim) $("liveNowSrc").textContent = "Hearing you…";
+      }
+    }
+    const clipMs = now - startedAt;
+    if (!speechAt) {
+      if (clipMs > 8000) stop(); // nobody spoke: drop this clip and keep listening
+      return;
+    }
+    const canSend = liveCanSpend() && now >= liveBackoffUntil && liveChunkQueue < 2;
+    const paused = now - lastLoudAt >= LIVE_PAUSE_MS && now - speechAt >= 600;
+    if ((paused && canSend) || (clipMs >= LIVE_CLIP_MAX_MS && canSend) || clipMs >= 28000) {
+      $("liveNowSrc").textContent = "Translating…";
+      stop();
+    }
+  }, 100);
 }
 
 async function sendLiveChunk(blob) {
@@ -1825,17 +1964,24 @@ async function sendLiveChunk(blob) {
   liveSpend();
   const from = src;
   const to = dst;
+  const twoWay = twoWayActive();
   try {
-    const res = await transcribeAndTranslateAudio(blob, from, to, true);
+    const res = await transcribeAndTranslateAudio(blob, from, to, true, twoWay);
     const transcript = String(res.transcript || "").trim();
     const translation = String(res.translation || "").trim();
     if (liveOn && transcript && translation) {
-      addLiveSegment(transcript, translation);
+      // In two-way mode Gemini says which language it heard; the translation is in the other one.
+      const spokeRight = twoWay && res.language === to.code;
+      addLiveSegment(transcript, translation, spokeRight);
       const seg = liveSegments[liveSegments.length - 1];
-      seg.from = from.code;
-      seg.to = to.code;
+      seg.from = spokeRight ? to.code : from.code;
+      seg.to = spokeRight ? from.code : to.code;
+      if (!spokeRight) scheduleReplies();
     }
-    if (liveOn && !livePaused) setLiveStatus(listeningText(), "on");
+    if (liveOn && !livePaused && !liveSpeakingReply) {
+      setLiveStatus(listeningText(), "on");
+      if (!liveInterim) $("liveNowSrc").textContent = "Listening…";
+    }
   } catch (err) {
     if (err && err.status === 429) {
       liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
@@ -1854,6 +2000,7 @@ function stopLiveEngines() {
     try { rec.abort(); } catch {}
   }
   clearTimeout(liveChunkTimer);
+  clearInterval(liveVadTimer);
   clearInterval(liveLevelTimer);
   const recorder = liveChunkRecorder;
   liveChunkRecorder = null;
@@ -1879,10 +2026,10 @@ function startLiveEngine() {
     checkGeminiOff();
     return;
   }
-  if (SpeechRecognition && !liveSpeechBroken) {
-    startLiveSpeech();
-  } else {
+  if (wantsClipEngine()) {
     startLiveChunks();
+  } else {
+    startLiveSpeech();
   }
 }
 
@@ -1908,6 +2055,7 @@ function openLive() {
   updateLiveLangs();
   updatePredictButton();
   updatePlanButton();
+  updateTwoWayButton();
   $("liveTopic").value = liveTopic;
   setLiveHint("");
   setLiveNow("Waiting for speech…", "");
@@ -2014,6 +2162,7 @@ $("liveClear").onclick = clearLiveTranscript;
 $("livePredict").onclick = togglePredict;
 $("liveRepliesBtn").onclick = () => requestReplies(true);
 $("livePlanBtn").onclick = cyclePlan;
+$("liveTwoWayBtn").onclick = toggleTwoWay;
 $("liveTopic").addEventListener("input", () => {
   liveTopic = $("liveTopic").value.trim().slice(0, 200);
   try { localStorage.setItem("tr_live_topic", liveTopic); } catch {}

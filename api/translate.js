@@ -217,6 +217,28 @@ module.exports = async function handler(req, res) {
         return send(res, 400, { error: "Unsupported audio type" });
       }
 
+      // Either of the two languages may be spoken: Gemini works out which.
+      if (body.auto === true) {
+        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. If there is no clear speech, use empty strings.
+Return strictly valid JSON with keys:
+- "language": code of the language spoken: "${from}" or "${to}"
+- "transcript": full accurate transcription of the spoken audio
+- "translation": natural translation into the other language
+- "note": ""`;
+        const autoRaw = await askGemini(
+          apiKey,
+          [{ inlineData: { data: audio, mimeType } }, { text: autoPrompt }],
+          { live: body.live === true }
+        );
+        const heardAuto = parseModelJson(autoRaw);
+        return send(res, 200, {
+          language: heardAuto.language === to ? to : from,
+          transcript: String(heardAuto.transcript || ""),
+          translation: String(heardAuto.translation || ""),
+          note: ""
+        });
+      }
+
       const prompt = `Listen carefully to the entire audio recording. The speaker is speaking in ${fromLabel} and may pause between thoughts—transcribe everything they said accurately, then translate it into ${toLabel} with a ${tone} tone.
 Return strictly valid JSON with keys:
 - "transcript": full accurate transcription of the spoken audio
@@ -365,6 +387,30 @@ Output only the translation, with no quotes, notes or explanations.` +
 
       const liveRaw = await askGemini(apiKey, [{ text: livePrompt }], { plainText: true, live: true });
       return send(res, 200, { translation: liveRaw.trim() });
+    }
+
+    // Either of the two languages may have been typed: Gemini works out which.
+    if (body.auto === true) {
+      const autoTextPrompt = `The text below is written in either ${fromLabel} or ${toLabel}. Work out which of the two it is, then translate it into the other one using ${TONE_GUIDES[tone]}.
+Return strictly valid JSON with keys:
+- "language": code of the language the text is written in: "${from}" or "${to}"
+- "translation": the translated text only
+- "note": an optional brief 1-sentence cultural or phrasing tip, written in the same language as the text (or empty string "" if straightforward)
+
+Text to translate:
+"""${text}"""`;
+      const autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }]);
+      let autoParsed;
+      try {
+        autoParsed = parseModelJson(autoTextRaw);
+      } catch {
+        autoParsed = { translation: autoTextRaw, note: "" };
+      }
+      return send(res, 200, {
+        language: autoParsed.language === to ? to : from,
+        translation: String(autoParsed.translation || autoTextRaw),
+        note: String(autoParsed.note || "")
+      });
     }
 
     const prompt = `Translate the following text from ${fromLabel} to ${toLabel} using ${TONE_GUIDES[tone]}.

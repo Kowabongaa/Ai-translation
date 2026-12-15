@@ -1373,3 +1373,11 @@ nav button.on::after {
 .live-actions .v-btn.done {
   margin-left: 0;
 }
+
+.live-seg {
+  cursor: pointer;
+}
+
+.live-actions .v-btn.hidden {
+  display: none;
+}
