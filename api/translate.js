@@ -19,7 +19,7 @@ const MAX_AUDIO_BASE64_CHARS = 4200000; // about 3 MB of audio
 
 // Must match the LANGUAGES list in app.js
 const LANGUAGES = {
-  en: "English",
+  en: "American English",
   "zh-TW": "中文 (繁體)",
   ja: "日本語",
   ko: "한국어",

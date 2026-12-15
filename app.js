@@ -4,7 +4,7 @@
 const MAX_AUDIO_BYTES = 3 * 1024 * 1024;
 
 const LANGUAGES = [
-  { flag: "🇬🇧", name: "English", code: "en", speech: "en-US" },
+  { flag: "🇺🇸", name: "English", code: "en", speech: "en-US" },
   { flag: "🇹🇼", name: "中文 (繁體)", code: "zh-TW", speech: "zh-TW" },
   { flag: "🇯🇵", name: "日本語", code: "ja", speech: "ja-JP" },
   { flag: "🇰🇷", name: "한국어", code: "ko", speech: "ko-KR" },
@@ -47,6 +47,9 @@ async function callTranslateApi(payload) {
 // App State
 let src = JSON.parse(localStorage.getItem("tr_src")) || LANGUAGES[0];
 let dst = JSON.parse(localStorage.getItem("tr_dst")) || LANGUAGES[1];
+// Saved choices keep only their language code: flags and names always come from the list above.
+src = LANGUAGES.find((l) => l.code === (src && src.code)) || LANGUAGES[0];
+dst = LANGUAGES.find((l) => l.code === (dst && dst.code)) || LANGUAGES[1];
 let history = JSON.parse(localStorage.getItem("tr_history")) || [
   { s: "Hello, how are you?", d: "你好，你好嗎？", srcCode: "en", dstCode: "zh-TW", t: "10:20 AM" },
   { s: "Thank you for waiting while I finished my thought.", d: "謝謝你在我說完想法的過程中耐心等候。", srcCode: "en", dstCode: "zh-TW", t: "Yesterday" }
