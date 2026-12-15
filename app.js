@@ -926,6 +926,7 @@ let liveLocalKey = "";
 let liveLocalGen = 0;
 let liveLocalBusy = false;
 let liveLocalNext = null;
+let liveLocalState = "none";        // "none" | "loading" | "ready" | "unavailable"
 // "Predict": while someone is mid-sentence, guess how the sentence will go on.
 const LIVE_PREDICT_MIN = 12;        // characters heard before the first guess
 const LIVE_PREDICT_GAP = 3000;      // at most one guess request per this many ms
@@ -1000,9 +1001,26 @@ function checkGeminiOff() {
   if (!liveOn || livePlanKey !== "off") return;
   if (liveLocal) {
     if (liveHintAction === "gemini-on") setLiveHint("");
+    // Translate anything that was said while the translator was still loading.
+    liveSegments.filter((seg) => !seg.dst && !seg.draft && !seg.mine).forEach((seg) => {
+      const words = seg.src;
+      liveLocal.translate(words).then((out) => {
+        if (!seg.dst && out && seg.src === words) {
+          seg.draft = out;
+          finishWithoutGemini(seg);
+          scrollLiveFeed();
+        }
+      }).catch(() => {});
+    });
     return;
   }
-  setLiveHint("Gemini is off, and this browser has no on-device translator for these languages (it needs Chrome on a computer). Tap here to switch Gemini back on.", true, "gemini-on");
+  setLiveHint(
+    liveLocalState === "loading"
+      ? "Gemini is off and the on-device translator is still getting ready (a one-time download). Translations start when it finishes. Tap here to use Gemini meanwhile."
+      : "Gemini is off, and this browser has no on-device translator for these languages (it needs Chrome on a computer). Tap here to switch Gemini back on.",
+    true,
+    "gemini-on"
+  );
 }
 
 function liveSpend() {
@@ -1053,6 +1071,9 @@ function finishWithoutGemini(seg) {
   if (seg.draft) {
     seg.dst = seg.draft;
     seg.dstEl.textContent = seg.draft;
+  } else if (!liveLocal && liveLocalState === "loading") {
+    seg.dstEl.textContent = "…";
+    seg.dstEl.classList.add("pending"); // translated as soon as the on-device translator is ready
   } else if (!liveLocal) {
     seg.dstEl.textContent = "(no on-device translator here)";
     seg.dstEl.classList.add("failed");
@@ -1158,9 +1179,12 @@ async function setupLiveLocal() {
     updatePlanButton();
   }
   if (!("Translator" in self)) {
+    liveLocalState = "unavailable";
     checkGeminiOff();
     return;
   }
+  liveLocalState = "loading";
+  checkGeminiOff();
 
   const options = {
     sourceLanguage: LIVE_LOCAL_CODES[src.code],
@@ -1170,6 +1194,7 @@ async function setupLiveLocal() {
     const availability = await self.Translator.availability(options);
     if (gen !== liveLocalGen) return;
     if (availability === "unavailable") {
+      liveLocalState = "unavailable";
       checkGeminiOff();
       return;
     }
@@ -1190,6 +1215,7 @@ async function setupLiveLocal() {
     }
     liveLocal = translator;
     liveLocalKey = key;
+    liveLocalState = "ready";
     setLiveBadge("Instant");
     if (!livePlanChosen) {
       livePlanKey = "saver"; // drafts are instant and free, so Gemini can go slowly
@@ -1197,7 +1223,10 @@ async function setupLiveLocal() {
     }
     checkGeminiOff();
   } catch {
-    if (gen === liveLocalGen) setLiveBadge("");
+    if (gen === liveLocalGen) {
+      setLiveBadge("");
+      liveLocalState = "unavailable";
+    }
   }
   if (gen === liveLocalGen) checkGeminiOff();
 }
@@ -1631,7 +1660,7 @@ function startLiveSpeech() {
     liveQuickStops = 0;
     liveResultCount += 1;
     liveAudioStarted = true;
-    if (liveResultCount === 1) setLiveHint("");
+    if (liveResultCount === 1 && liveHintAction !== "gemini-on") setLiveHint("");
     let interim = "";
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const piece = event.results[i][0].transcript;
