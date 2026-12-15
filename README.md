@@ -38,10 +38,12 @@ vercel.com/new, add the same environment variable, and redeploy.
 
 ## Optional
 
-- `GEMINI_MODEL` - set this environment variable to switch models without
-  editing code. Default is `gemini-3.1-flash-lite`, chosen because its free
-  allowance is much larger than Flash's. If a model is not available to your key,
-  the app falls back to `gemini-3-flash-preview`.
+- `GEMINI_MODEL` - model for the Translate button and the mic. Default
+  `gemini-3-flash-preview` (better quality).
+- `GEMINI_LIVE_MODEL` - model for Live meeting mode. Default
+  `gemini-3.1-flash-lite`, because its free allowance is much larger. Each model
+  falls back to the other if it is unavailable, and the Translate button falls
+  back to the live model when the main model's allowance is used up.
 - `GEMINI_THINKING` - how much the model reasons before answering: `MINIMAL`
   (default, fastest), `LOW`, `MEDIUM` or `HIGH`.
 - Region: change `"regions"` in `vercel.json` if most users are not in East Asia.

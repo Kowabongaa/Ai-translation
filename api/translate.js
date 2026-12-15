@@ -3,18 +3,18 @@
 // environment variable set in the Vercel dashboard. It is never sent
 // to the browser.
 
-// Flash-Lite is the default because its free allowance is far larger than
-// Flash's. Set GEMINI_MODEL in Vercel to use another model. If the first model
-// is not available to the key, the next one in the list is used instead.
-const MODELS = [process.env.GEMINI_MODEL || "gemini-3.1-flash-lite", "gemini-3-flash-preview"].filter(
-  (name, i, all) => name && all.indexOf(name) === i
-);
-let activeModel = 0;
+// Two models. The Translate button and the mic use the stronger model, for
+// quality. Live meeting mode sends many more requests, so it uses Flash-Lite,
+// whose free allowance is far larger. Each falls back to the other: when a
+// model is unknown to the key, and (for the Translate button) when the stronger
+// model's allowance is used up.
+const MAIN_MODEL = process.env.GEMINI_MODEL || "gemini-3-flash-preview";
+const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-3.1-flash-lite";
 
-function geminiUrl() {
+function geminiUrl(model) {
   return (
     "https://generativelanguage.googleapis.com/v1beta/models/" +
-    encodeURIComponent(MODELS[activeModel]) +
+    encodeURIComponent(model) +
     ":generateContent"
   );
 }
@@ -89,12 +89,12 @@ function parseModelJson(text) {
   return JSON.parse(cleaned);
 }
 
-async function callGemini(apiKey, parts, withThinkingLevel, asJson) {
+async function callGemini(apiKey, model, parts, withThinkingLevel, asJson) {
   const generationConfig = asJson ? { responseMimeType: "application/json" } : {};
   if (withThinkingLevel) {
     generationConfig.thinkingConfig = { thinkingLevel: THINKING_LEVEL };
   }
-  const response = await fetch(geminiUrl(), {
+  const response = await fetch(geminiUrl(model), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -117,19 +117,27 @@ async function callGemini(apiKey, parts, withThinkingLevel, asJson) {
 
 async function askGemini(apiKey, parts, options) {
   const asJson = !(options && options.plainText);
-  let { response, data } = await callGemini(apiKey, parts, true, asJson);
+  const live = Boolean(options && options.live);
+  const models = (live ? [LIVE_MODEL, MAIN_MODEL] : [MAIN_MODEL, LIVE_MODEL]).filter(
+    (name, n, all) => all.indexOf(name) === n
+  );
 
-  // A model that does not take a thinking level rejects the setting:
-  // ask again without it rather than failing the translation.
-  const message = (data && data.error && data.error.message) || "";
-  if (response.status === 400 && /thinking/i.test(message)) {
-    ({ response, data } = await callGemini(apiKey, parts, false, asJson));
-  }
+  let response;
+  let data;
+  for (let n = 0; n < models.length; n++) {
+    ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson));
 
-  // The model name is unknown to this key: move to the next model and ask again.
-  if (response.status === 404 && activeModel < MODELS.length - 1) {
-    activeModel += 1;
-    ({ response, data } = await callGemini(apiKey, parts, true, asJson));
+    // A model that does not take a thinking level rejects the setting:
+    // ask again without it rather than failing the translation.
+    const message = (data && data.error && data.error.message) || "";
+    if (response.status === 400 && /thinking/i.test(message)) {
+      ({ response, data } = await callGemini(apiKey, models[n], parts, false, asJson));
+    }
+
+    if (n === models.length - 1) break;
+    if (response.status === 404) continue; // this key does not have that model
+    if (response.status === 429 && !live) continue; // allowance used up: the other model keeps Translate working
+    break;
   }
 
   if (!response.ok) {
@@ -215,10 +223,11 @@ Return strictly valid JSON with keys:
 - "translation": natural translation in ${LANGUAGES[to]}
 - "note": optional brief phrasing note (or "")`;
 
-      const raw = await askGemini(apiKey, [
-        { inlineData: { data: audio, mimeType } },
-        { text: prompt }
-      ]);
+      const raw = await askGemini(
+        apiKey,
+        [{ inlineData: { data: audio, mimeType } }, { text: prompt }],
+        { live: body.live === true }
+      );
       const parsed = parseModelJson(raw);
       return send(res, 200, {
         transcript: String(parsed.transcript || ""),
@@ -250,7 +259,7 @@ Return strictly valid JSON: {"items":[{"n":1,"heard":"...","translation":"..."}]
           : "") +
         `\n\n<speech>\n${lines.map((line, n) => `${n + 1}. ${line}`).join("\n")}\n</speech>`;
 
-      const batchRaw = await askGemini(apiKey, [{ text: batchPrompt }]);
+      const batchRaw = await askGemini(apiKey, [{ text: batchPrompt }], { live: true });
       let batchParsed;
       try {
         batchParsed = parseModelJson(batchRaw);
@@ -293,7 +302,7 @@ Return strictly valid JSON: {"replies":[{"say":"...","romanization":"...","meani
 ${text}
 </conversation>`;
 
-      const repliesRaw = await askGemini(apiKey, [{ text: repliesPrompt }]);
+      const repliesRaw = await askGemini(apiKey, [{ text: repliesPrompt }], { live: true });
       let parsedReplies;
       try {
         parsedReplies = parseModelJson(repliesRaw);
@@ -326,7 +335,7 @@ Return strictly valid JSON with keys:
           : "") +
         `\n\n<speech>\n${text}\n</speech>`;
 
-      const predictRaw = await askGemini(apiKey, [{ text: predictPrompt }]);
+      const predictRaw = await askGemini(apiKey, [{ text: predictPrompt }], { live: true });
       let guess;
       try {
         guess = parseModelJson(predictRaw);
@@ -354,14 +363,14 @@ Output only the translation, with no quotes, notes or explanations.` +
           : "") +
         `\n\n<speech>\n${text}\n</speech>`;
 
-      const liveRaw = await askGemini(apiKey, [{ text: livePrompt }], { plainText: true });
+      const liveRaw = await askGemini(apiKey, [{ text: livePrompt }], { plainText: true, live: true });
       return send(res, 200, { translation: liveRaw.trim() });
     }
 
     const prompt = `Translate the following text from ${fromLabel} to ${toLabel} using ${TONE_GUIDES[tone]}.
 Return strictly valid JSON with keys:
 - "translation": the translated text only
-- "note": an optional brief 1-sentence cultural or phrasing tip (or empty string "" if straightforward)
+- "note": an optional brief 1-sentence cultural or phrasing tip, written in ${LANGUAGES[from]} (or empty string "" if straightforward)
 
 Text to translate:
 """${text}"""`;

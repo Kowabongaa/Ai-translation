@@ -128,7 +128,7 @@ async function translateWithGemini(text, fromLang, toLang) {
 }
 
 // Gemini Multimodal Audio Transcription + Translation (via the server function)
-async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang) {
+async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang, live) {
   if (audioBlob.size > MAX_AUDIO_BYTES) {
     throw new Error("Recording is too long for AI Audio. Try a shorter clip, or use Live Mic.");
   }
@@ -146,7 +146,8 @@ async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang) {
     mimeType: audioBlob.type || "audio/webm",
     from: fromLang.code,
     to: toLang.code,
-    tone
+    tone,
+    live: Boolean(live)
   });
 }
 
@@ -1681,7 +1682,7 @@ async function sendLiveChunk(blob) {
   const from = src;
   const to = dst;
   try {
-    const res = await transcribeAndTranslateAudio(blob, from, to);
+    const res = await transcribeAndTranslateAudio(blob, from, to, true);
     const transcript = String(res.transcript || "").trim();
     const translation = String(res.translation || "").trim();
     if (liveOn && transcript && translation) {
