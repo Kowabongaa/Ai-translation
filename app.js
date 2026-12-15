@@ -899,6 +899,30 @@ let liveReplyBusy = false;
 let liveReplySeq = 0;
 let liveReplyBackoffUntil = 0;
 let liveSpeakingReply = false;
+// Watchdog: notice when the microphone or the browser's speech recognition is not delivering.
+const LIVE_DEAD_AFTER = 5000;       // recogniser never opened the mic: switch engines
+const LIVE_HINT_AFTER = 9000;       // mic open but nothing recognised: offer help
+let liveEngineStartedAt = 0;
+let liveAudioStarted = false;
+let liveResultCount = 0;
+let liveLoudest = 0;
+let liveMicPermission = "unknown";  // "granted" | "prompt" | "denied" | "unknown"
+
+// While the browser is still asking for microphone permission nothing can be
+// heard, so the watchdog must not count that time.
+function watchMicPermission() {
+  try {
+    navigator.permissions.query({ name: "microphone" }).then((status) => {
+      liveMicPermission = status.state;
+      status.onchange = () => {
+        liveMicPermission = status.state;
+        if (status.state === "granted") liveEngineStartedAt = Date.now();
+      };
+    }).catch(() => {});
+  } catch {
+    /* Permissions API not available: fall back to the longer wait below */
+  }
+}
 // clip engine
 let liveStream = null;
 let liveChunkRecorder = null;
@@ -915,6 +939,39 @@ function setLiveStatus(text, state) {
 
 function updateLiveLangs() {
   $("liveLangs").textContent = `${src.name} → ${dst.name}`;
+}
+
+function listeningText() {
+  return liveEngine === "chunks"
+    ? `Listening for ${src.name} (AI Audio, a few seconds behind)`
+    : `Listening for ${src.name} — translating as people speak`;
+}
+
+function setLiveHint(text, clickable) {
+  const hint = $("liveHint");
+  hint.textContent = text || "";
+  hint.classList.toggle("hidden", !text);
+  hint.disabled = !clickable;
+}
+
+function liveWatchdog() {
+  if (!liveOn || livePaused || liveSpeakingReply || !liveEngineStartedAt) return;
+  const waited = Date.now() - liveEngineStartedAt;
+
+  if (liveEngine === "speech") {
+    const deadAfter = liveMicPermission === "granted" ? LIVE_DEAD_AFTER : LIVE_DEAD_AFTER * 3;
+    if (liveMicPermission === "prompt" || liveMicPermission === "denied") return; // waiting on the permission prompt
+    if (!liveAudioStarted && liveResultCount === 0 && waited > deadAfter) {
+      // The browser has a speech API but it never opened the microphone (common outside Chrome).
+      switchLiveToChunks();
+      return;
+    }
+    if (liveResultCount === 0 && waited > LIVE_HINT_AFTER) {
+      setLiveHint(`Nothing heard yet. Make sure ${src.name} is the language being spoken (Swap languages changes it). Still nothing? Tap here to listen with AI Audio instead.`, true);
+    }
+  } else if (liveEngine === "chunks" && liveAudioCtx && waited > LIVE_HINT_AFTER && liveLoudest < LIVE_SILENCE_LEVEL) {
+    setLiveHint("The microphone is silent. Check that the right microphone is selected and not muted (the icon in the address bar), then Pause and Resume.", false);
+  }
 }
 
 function setLiveBadge(text) {
@@ -1279,7 +1336,7 @@ function translateLiveSegment(seg) {
       seg.dstEl.textContent = seg.dst || seg.draft || "(no translation)";
       seg.dstEl.classList.remove("pending", "failed", "draft");
       if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
-        setLiveStatus(liveEngine === "chunks" ? "Listening (AI Audio, a few seconds behind)" : "Listening — translating as people speak", "on");
+        setLiveStatus(listeningText(), "on");
       }
     })
     .catch((err) => {
@@ -1346,6 +1403,10 @@ function maybeTranslateInterim() {
 function startLiveSpeech() {
   liveEngine = "speech";
   liveQuickStops = 0;
+  liveEngineStartedAt = Date.now();
+  liveAudioStarted = false;
+  liveResultCount = 0;
+  setLiveHint("");
   const rec = new SpeechRecognition();
   liveRec = rec;
   rec.lang = src.speech;
@@ -1355,13 +1416,24 @@ function startLiveSpeech() {
   rec.onstart = () => {
     liveRecStartedAt = Date.now();
     if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
-      setLiveStatus("Listening — translating as people speak", "on");
+      setLiveStatus(listeningText(), "on");
     }
+  };
+
+  rec.onaudiostart = () => {
+    if (rec === liveRec) liveAudioStarted = true;
+  };
+
+  rec.onspeechstart = () => {
+    if (rec === liveRec && !liveInterim) $("liveNowSrc").textContent = "Hearing you…";
   };
 
   rec.onresult = (event) => {
     if (rec !== liveRec) return;
     liveQuickStops = 0;
+    liveResultCount += 1;
+    liveAudioStarted = true;
+    if (liveResultCount === 1) setLiveHint("");
     let interim = "";
     for (let i = event.resultIndex; i < event.results.length; i++) {
       const piece = event.results[i][0].transcript;
@@ -1448,6 +1520,9 @@ function switchLiveToChunks() {
 // ---- Engine 2: short clips sent to Gemini (any browser) -------------------
 async function startLiveChunks() {
   liveEngine = "chunks";
+  liveEngineStartedAt = 0;
+  liveLoudest = 0;
+  setLiveHint("");
   setLiveStatus("Starting microphone…", "on");
   try {
     liveStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1475,13 +1550,17 @@ async function startLiveChunks() {
       analyser.getFloatTimeDomainData(samples);
       let sum = 0;
       for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
-      liveChunkPeak = Math.max(liveChunkPeak, Math.sqrt(sum / samples.length));
+      const level = Math.sqrt(sum / samples.length);
+      liveChunkPeak = Math.max(liveChunkPeak, level);
+      liveLoudest = Math.max(liveLoudest, level);
+      if (level >= LIVE_SILENCE_LEVEL && !$("liveHint").classList.contains("hidden") && $("liveHint").disabled) setLiveHint("");
     }, 100);
   } catch {
     liveAudioCtx = null; // no loudness check: every clip is sent
   }
 
-  setLiveStatus("Listening (AI Audio, a few seconds behind)", "on");
+  liveEngineStartedAt = Date.now();
+  setLiveStatus(listeningText(), "on");
   setLiveNow("Listening… translations arrive every few seconds.", "");
   recordLiveChunk();
 }
@@ -1528,7 +1607,7 @@ async function sendLiveChunk(blob) {
       seg.from = from.code;
       seg.to = to.code;
     }
-    if (liveOn && !livePaused) setLiveStatus("Listening (AI Audio, a few seconds behind)", "on");
+    if (liveOn && !livePaused) setLiveStatus(listeningText(), "on");
   } catch (err) {
     if (err && err.status === 429) {
       liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
@@ -1609,8 +1688,10 @@ function openLive() {
     }
     maybeTranslateInterim();
     maybePredict();
+    liveWatchdog();
   }, 500);
   keepScreenOn();
+  watchMicPermission();
   setupLiveLocal();
   startLiveEngine();
 }
@@ -1638,6 +1719,7 @@ function toggleLivePause() {
   $("livePause").textContent = livePaused ? "Resume" : "Pause";
   if (livePaused) {
     stopLiveEngines();
+    setLiveHint("");
     setLiveStatus("Paused", "paused");
     setLiveNow("Paused. Tap Resume to keep listening.", "");
   } else {
@@ -1695,6 +1777,10 @@ $("liveCopy").onclick = copyLiveTranscript;
 $("liveClear").onclick = clearLiveTranscript;
 $("livePredict").onclick = togglePredict;
 $("liveRepliesBtn").onclick = toggleReplies;
+$("liveHint").onclick = () => {
+  setLiveHint("");
+  if (liveOn && !livePaused && liveEngine === "speech") switchLiveToChunks();
+};
 
 // Coming back to the tab: make sure the screen stays on again.
 document.addEventListener("visibilitychange", () => {
