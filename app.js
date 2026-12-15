@@ -1,0 +1,1417 @@
+// Gemini is called by the site's own server function (/api/translate), which
+// holds the API key. Nothing secret lives in this file and visitors never
+// enter a key.
+const MAX_AUDIO_BYTES = 3 * 1024 * 1024;
+
+const LANGUAGES = [
+  { flag: "🇬🇧", name: "English", code: "en", speech: "en-US" },
+  { flag: "🇹🇼", name: "中文 (繁體)", code: "zh-TW", speech: "zh-TW" },
+  { flag: "🇯🇵", name: "日本語", code: "ja", speech: "ja-JP" },
+  { flag: "🇰🇷", name: "한국어", code: "ko", speech: "ko-KR" },
+  { flag: "🇪🇸", name: "Español", code: "es", speech: "es-ES" },
+  { flag: "🇫🇷", name: "Français", code: "fr", speech: "fr-FR" },
+  { flag: "🇩🇪", name: "Deutsch", code: "de", speech: "de-DE" },
+  { flag: "🇻🇳", name: "Tiếng Việt", code: "vi", speech: "vi-VN" },
+  { flag: "🇹🇭", name: "ไทย", code: "th", speech: "th-TH" }
+];
+
+const $ = (id) => document.getElementById(id);
+
+async function callTranslateApi(payload) {
+  let response;
+  try {
+    response = await fetch("/api/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+  } catch {
+    throw new Error("Could not reach the translation server. Check your connection.");
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const error = new Error((data && data.error) || `Translation server error (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  return data || {};
+}
+
+// App State
+let src = JSON.parse(localStorage.getItem("tr_src")) || LANGUAGES[0];
+let dst = JSON.parse(localStorage.getItem("tr_dst")) || LANGUAGES[1];
+let history = JSON.parse(localStorage.getItem("tr_history")) || [
+  { s: "Hello, how are you?", d: "你好，你好嗎？", srcCode: "en", dstCode: "zh-TW", t: "10:20 AM" },
+  { s: "Thank you for waiting while I finished my thought.", d: "謝謝你在我說完想法的過程中耐心等候。", srcCode: "en", dstCode: "zh-TW", t: "Yesterday" }
+];
+let favorites = JSON.parse(localStorage.getItem("tr_favorites")) || [];
+let voiceMode = localStorage.getItem("tr_voice_mode") || "live"; // 'live' | 'gemini-audio'
+let tone = localStorage.getItem("tr_tone") || "natural";
+let autoTranslateVoice = localStorage.getItem("tr_auto_voice") !== "false";
+let currentResult = null;
+let pickingTarget = "src";
+
+// Voice Recording State
+let isRecording = false;
+let isPaused = false;
+let timerInterval = null;
+let elapsedSeconds = 0;
+
+// Web Speech API (Continuous Live Mic)
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let committedTranscript = "";
+let liveSessionActive = false;
+let liveStartedAt = 0;
+let liveQuickEnds = 0;
+
+// MediaRecorder (Gemini Multimodal Audio Recording)
+let mediaRecorder = null;
+let mediaStream = null;
+let audioChunks = [];
+
+function saveState() {
+  localStorage.setItem("tr_src", JSON.stringify(src));
+  localStorage.setItem("tr_dst", JSON.stringify(dst));
+  localStorage.setItem("tr_history", JSON.stringify(history));
+  localStorage.setItem("tr_favorites", JSON.stringify(favorites));
+  localStorage.setItem("tr_voice_mode", voiceMode);
+  localStorage.setItem("tr_tone", tone);
+  localStorage.setItem("tr_auto_voice", String(autoTranslateVoice));
+}
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(t._tid);
+  t._tid = setTimeout(() => t.classList.remove("show"), 3200);
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  }[c]));
+}
+
+// Gemini AI Text Translation (via the server function)
+async function translateWithGemini(text, fromLang, toLang) {
+  const data = await callTranslateApi({
+    mode: "text",
+    text,
+    from: fromLang.code,
+    to: toLang.code,
+    tone
+  });
+  return {
+    translation: data.translation || "",
+    note: data.note || ""
+  };
+}
+
+// Gemini Multimodal Audio Transcription + Translation (via the server function)
+async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang) {
+  if (audioBlob.size > MAX_AUDIO_BYTES) {
+    throw new Error("Recording is too long for AI Audio. Try a shorter clip, or use Live Mic.");
+  }
+
+  const base64Audio = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(reader.result.split(",")[1]);
+    reader.onerror = reject;
+    reader.readAsDataURL(audioBlob);
+  });
+
+  return callTranslateApi({
+    mode: "audio",
+    audio: base64Audio,
+    mimeType: audioBlob.type || "audio/webm",
+    from: fromLang.code,
+    to: toLang.code,
+    tone
+  });
+}
+
+// Render UI
+function render() {
+  $("srcFlag").textContent = src.flag;
+  $("srcName").textContent = src.name;
+  $("dstFlag").textContent = dst.flag;
+  $("dstName").textContent = dst.name;
+  $("r1Flag").textContent = dst.flag;
+  $("r1Name").textContent = dst.name;
+  $("r2Flag").textContent = src.flag;
+  $("r2Name").textContent = src.name;
+
+  $("voiceModePill").textContent = voiceMode === "live" ? "Live Mic" : "AI Audio";
+  $("profileVoiceMode").value = voiceMode;
+  $("modalVoiceMode").value = voiceMode;
+  $("toneSelect").value = tone;
+  $("modalTone").value = tone;
+  $("autoTranslateVoice").checked = autoTranslateVoice;
+
+  updateClearButton();
+  updateFavoriteStar();
+
+  // Recent History Preview (top 3)
+  $("historyPreview").innerHTML = history.slice(0, 3).map((h, i) => `
+    <div class="hist-item" data-idx="${i}">
+      <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg>
+      <div class="t">
+        <div class="src">${escapeHtml(h.s)}</div>
+        <div class="dst">→ ${escapeHtml(h.d)}</div>
+      </div>
+      <span class="time">${escapeHtml(h.t)}</span>
+    </div>
+  `).join("") || `<div class="empty-state">No translations yet. Type or tap the mic to start.</div>`;
+
+  document.querySelectorAll("#historyPreview .hist-item").forEach((el) => {
+    el.onclick = () => loadHistoryItem(history[Number(el.dataset.idx)]);
+  });
+
+  // Full History List
+  $("historyFullList").innerHTML = history.map((h, i) => `
+    <div class="hist-item" data-idx="${i}">
+      <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg>
+      <div class="t">
+        <div class="src">${escapeHtml(h.s)}</div>
+        <div class="dst">→ ${escapeHtml(h.d)}</div>
+      </div>
+      <span class="time">${escapeHtml(h.t)}</span>
+    </div>
+  `).join("") || `<div class="empty-state">Your translation history is empty.</div>`;
+
+  document.querySelectorAll("#historyFullList .hist-item").forEach((el) => {
+    el.onclick = () => {
+      switchTab("translate");
+      loadHistoryItem(history[Number(el.dataset.idx)]);
+    };
+  });
+
+  // Favorites List
+  $("favCount").textContent = favorites.length;
+  $("favoritesList").innerHTML = favorites.map((f, i) => `
+    <div class="hist-item" data-idx="${i}">
+      <svg viewBox="0 0 24 24" style="fill:#f5a623;stroke:#f5a623"><path d="m12 2 3 6.5 7 .8-5.2 4.8 1.4 7L12 17.6 5.8 21l1.4-7L2 9.3l7-.8z"/></svg>
+      <div class="t">
+        <div class="src">${escapeHtml(f.s)}</div>
+        <div class="dst">→ ${escapeHtml(f.d)}</div>
+      </div>
+      <span class="time">${escapeHtml(f.t)}</span>
+    </div>
+  `).join("") || `<div class="empty-state">Tap the star icon on any translation to save it here.</div>`;
+
+  document.querySelectorAll("#favoritesList .hist-item").forEach((el) => {
+    el.onclick = () => {
+      switchTab("translate");
+      loadHistoryItem(favorites[Number(el.dataset.idx)]);
+    };
+  });
+}
+
+function loadHistoryItem(item) {
+  if (!item) return;
+  $("input").value = item.s;
+  $("r1Text").textContent = item.d;
+  $("r1Text").classList.remove("placeholder");
+  $("r2Text").textContent = item.s;
+  $("r2Text").classList.remove("placeholder");
+  $("r1Note").classList.add("hidden");
+  currentResult = { s: item.s, d: item.d, srcCode: src.code, dstCode: dst.code, t: item.t };
+  updateClearButton();
+  updateFavoriteStar();
+}
+
+function updateClearButton() {
+  $("clearInput").classList.toggle("hidden", !$("input").value.trim());
+}
+
+function updateFavoriteStar() {
+  const isFav = currentResult && favorites.some((f) => f.s === currentResult.s && f.d === currentResult.d);
+  $("favCurrent").classList.toggle("saved", Boolean(isFav));
+}
+
+function addHistory(s, d) {
+  const timeStr = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  currentResult = { s, d, srcCode: src.code, dstCode: dst.code, t: timeStr };
+  history = history.filter((item) => !(item.s === s && item.d === d));
+  history.unshift(currentResult);
+  history = history.slice(0, 30);
+  saveState();
+  render();
+}
+
+// Execute Translation
+async function runTranslation() {
+  const text = $("input").value.trim();
+  if (!text) {
+    $("input").focus();
+    return;
+  }
+
+  $("go").disabled = true;
+  $("goLabel").textContent = "Translating...";
+  $("r1Text").textContent = "Translating with Gemini AI...";
+  $("r1Text").classList.add("placeholder");
+  $("r1Note").classList.add("hidden");
+
+  try {
+    const res = await translateWithGemini(text, src, dst);
+    $("r1Text").textContent = res.translation;
+    $("r1Text").classList.remove("placeholder");
+    $("r2Text").textContent = text;
+    $("r2Text").classList.remove("placeholder");
+
+    if (res.note) {
+      $("r1Note").textContent = "💡 " + res.note;
+      $("r1Note").classList.remove("hidden");
+    }
+    addHistory(text, res.translation);
+  } catch (err) {
+    console.error(err);
+    $("r1Text").textContent = err.message || "Translation error. Please try again.";
+    toast(err.message || "Translation failed");
+  } finally {
+    $("go").disabled = false;
+    $("goLabel").textContent = "Translate";
+  }
+}
+
+// =========================================================================
+// PATIENT VOICE RECORDING (Never cuts off mid-sentence during pauses)
+// =========================================================================
+
+function formatTimer(sec) {
+  const m = String(Math.floor(sec / 60)).padStart(2, "0");
+  const s = String(sec % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+
+function startTimer() {
+  clearInterval(timerInterval);
+  timerInterval = setInterval(() => {
+    if (!isPaused) {
+      elapsedSeconds += 1;
+      $("voiceTimer").textContent = formatTimer(elapsedSeconds);
+    }
+  }, 1000);
+}
+
+function showVoiceUI(active) {
+  isRecording = active;
+  $("inputCard").classList.toggle("recording", active);
+  $("micBtn").classList.toggle("active", active);
+  $("voicePanel").classList.toggle("hidden", !active);
+  $("inputTools").classList.toggle("hidden", active);
+}
+
+async function startVoiceRecording() {
+  if (isRecording) return;
+
+  elapsedSeconds = 0;
+  isPaused = false;
+  $("voiceTimer").textContent = "00:00";
+  $("voicePanel").classList.remove("paused");
+  $("voicePauseBtn").textContent = "Pause";
+
+  if (voiceMode === "live" && SpeechRecognition) {
+    startContinuousSpeechRecognition();
+  } else {
+    if (voiceMode === "live" && !SpeechRecognition) {
+      toast("Live Speech API unavailable — using AI Audio Recorder");
+    }
+    await startGeminiAudioRecorder();
+  }
+}
+
+// Live speech recognition is a browser feature and is missing or blocked in some
+// browsers. When it fails, record the audio instead and let Gemini transcribe it.
+async function switchToAudioRecorder(message) {
+  if (!liveSessionActive) return;
+  liveSessionActive = false;
+  const dead = recognition;
+  recognition = null;
+  if (dead) {
+    dead.onend = null;
+    dead.onerror = null;
+    dead.onresult = null;
+    try { dead.abort(); } catch {}
+  }
+  clearInterval(timerInterval);
+  showVoiceUI(false);
+  voiceMode = "gemini-audio";
+  saveState();
+  render();
+  toast(message);
+  elapsedSeconds = 0;
+  $("voiceTimer").textContent = "00:00";
+  await startGeminiAudioRecorder();
+}
+
+// Mode 1: Continuous Live SpeechRecognition with automatic silence recovery
+function startContinuousSpeechRecognition() {
+  const existing = $("input").value.trim();
+  committedTranscript = existing ? existing + " " : "";
+  liveSessionActive = true;
+  liveQuickEnds = 0;
+  liveStartedAt = Date.now();
+
+  recognition = new SpeechRecognition();
+  recognition.lang = src.speech;
+  recognition.continuous = true;
+  recognition.interimResults = true;
+
+  recognition.onstart = () => {
+    liveStartedAt = Date.now();
+    showVoiceUI(true);
+    $("voiceStatus").textContent = "Listening — pause anytime to think";
+    $("voiceInterim").textContent = "Speak naturally. We won't stop until you tap Done Speaking.";
+    startTimer();
+  };
+
+  recognition.onresult = (event) => {
+    liveQuickEnds = 0;
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const chunk = event.results[i][0].transcript;
+      if (event.results[i].isFinal) {
+        committedTranscript += chunk.trim() + " ";
+      } else {
+        interim += chunk;
+      }
+    }
+    $("input").value = (committedTranscript + interim).trim();
+    $("voiceInterim").textContent = interim ? `Hearing: "${interim}"` : "Listening... take your time.";
+    updateClearButton();
+  };
+
+  recognition.onerror = (event) => {
+    const error = event.error;
+    if (error === "no-speech" || error === "aborted") {
+      // Expected during long pauses — let onend restart seamlessly
+      return;
+    }
+    if (error === "not-allowed") {
+      cleanupVoiceResources();
+      toast("Microphone is blocked. Allow the mic for this site in your browser.");
+      return;
+    }
+    if (error === "audio-capture") {
+      cleanupVoiceResources();
+      toast("No microphone was found.");
+      return;
+    }
+    // network, service-not-allowed, language-not-supported and similar:
+    // live recognition cannot run in this browser.
+    switchToAudioRecorder("Live Mic isn't available in this browser. Switched to AI Audio.");
+  };
+
+  // Key fix: Browsers end SpeechRecognition after ~5s of silence.
+  // Automatically restart while liveSessionActive is true and not paused!
+  recognition.onend = () => {
+    if (!liveSessionActive || isPaused) return;
+
+    // A healthy session only ends after several seconds of silence. If it keeps
+    // ending right after it starts, recognition is not working here.
+    liveQuickEnds = Date.now() - liveStartedAt < 1500 ? liveQuickEnds + 1 : 0;
+    if (liveQuickEnds >= 3) {
+      switchToAudioRecorder("Live Mic isn't working in this browser. Switched to AI Audio.");
+      return;
+    }
+
+    liveStartedAt = Date.now();
+    try {
+      recognition.start();
+    } catch {
+      setTimeout(() => {
+        if (liveSessionActive && !isPaused && recognition) {
+          try { recognition.start(); } catch {}
+        }
+      }, 180);
+    }
+  };
+
+  try {
+    recognition.start();
+  } catch (err) {
+    switchToAudioRecorder("Live Mic couldn't start here. Switched to AI Audio.");
+  }
+}
+
+// Mode 2: Full MediaRecorder -> Gemini Audio Transcription & Translation
+async function startGeminiAudioRecorder() {
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioChunks = [];
+    // Speech does not need music-quality audio: a low bitrate makes the upload
+    // several times smaller, so AI Audio answers sooner.
+    try {
+      mediaRecorder = new MediaRecorder(mediaStream, { audioBitsPerSecond: 32000 });
+    } catch {
+      mediaRecorder = new MediaRecorder(mediaStream);
+    }
+
+    mediaRecorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) audioChunks.push(e.data);
+    };
+
+    mediaRecorder.start(500);
+    showVoiceUI(true);
+    $("voiceStatus").textContent = "Recording full audio — pause as long as you need";
+    $("voiceInterim").textContent = "AI will transcribe & translate everything once you tap Done Speaking.";
+    startTimer();
+  } catch (err) {
+    console.error(err);
+    toast("Microphone access denied or unavailable");
+  }
+}
+
+function togglePauseVoice() {
+  if (!isRecording) return;
+  isPaused = !isPaused;
+  $("voicePanel").classList.toggle("paused", isPaused);
+  $("voicePauseBtn").textContent = isPaused ? "Resume" : "Pause";
+  $("voiceStatus").textContent = isPaused
+    ? "Paused — tap Resume whenever you're ready"
+    : "Listening — pause anytime to think";
+
+  if (liveSessionActive && recognition) {
+    if (isPaused) {
+      try { recognition.stop(); } catch {}
+    } else {
+      try { recognition.start(); } catch {}
+    }
+  } else if (mediaRecorder) {
+    if (isPaused && mediaRecorder.state === "recording") {
+      mediaRecorder.pause();
+    } else if (!isPaused && mediaRecorder.state === "paused") {
+      mediaRecorder.resume();
+    }
+  }
+}
+
+function cleanupVoiceResources() {
+  liveSessionActive = false;
+  clearInterval(timerInterval);
+  if (recognition) {
+    try { recognition.stop(); } catch {}
+    recognition = null;
+  }
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
+  }
+  showVoiceUI(false);
+}
+
+function cancelVoiceRecording() {
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    try { mediaRecorder.stop(); } catch {}
+  }
+  mediaRecorder = null;
+  audioChunks = [];
+  cleanupVoiceResources();
+  toast("Voice recording canceled");
+}
+
+async function finishVoiceRecording() {
+  if (liveSessionActive) {
+    cleanupVoiceResources();
+    const finalText = $("input").value.trim();
+    if (finalText && autoTranslateVoice) {
+      await runTranslation();
+    } else if (!finalText) {
+      toast("No speech detected");
+    }
+    return;
+  }
+
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    const recorderRef = mediaRecorder;
+    const blobPromise = new Promise((resolve) => {
+      recorderRef.onstop = () => {
+        resolve(new Blob(audioChunks, { type: recorderRef.mimeType || "audio/webm" }));
+      };
+    });
+    recorderRef.stop();
+    cleanupVoiceResources();
+    mediaRecorder = null;
+
+    const audioBlob = await blobPromise;
+    if (audioBlob.size < 400) {
+      toast("Recording too short");
+      return;
+    }
+
+    $("go").disabled = true;
+    $("goLabel").textContent = "Processing Audio...";
+    $("r1Text").textContent = "Gemini AI is transcribing and translating your voice...";
+    $("r1Text").classList.add("placeholder");
+
+    try {
+      const res = await transcribeAndTranslateAudio(audioBlob, src, dst);
+      $("input").value = res.transcript || "";
+      updateClearButton();
+      $("r1Text").textContent = res.translation || "";
+      $("r1Text").classList.remove("placeholder");
+      $("r2Text").textContent = res.transcript || "";
+      $("r2Text").classList.remove("placeholder");
+
+      if (res.note) {
+        $("r1Note").textContent = "💡 " + res.note;
+        $("r1Note").classList.remove("hidden");
+      }
+      if (res.transcript && res.translation) {
+        addHistory(res.transcript, res.translation);
+      }
+    } catch (err) {
+      console.error(err);
+      $("r1Text").textContent = err.message || "Audio translation failed.";
+      toast(err.message || "Could not process audio");
+    } finally {
+      $("go").disabled = false;
+      $("goLabel").textContent = "Translate";
+    }
+  }
+}
+
+// =========================================================================
+// LANGUAGE PICKER & NAVIGATION
+// =========================================================================
+
+function openLanguageModal(target) {
+  pickingTarget = target;
+  $("langModalTitle").textContent = target === "src" ? "Translate From" : "Translate To";
+  const current = target === "src" ? src : dst;
+
+  $("langList").innerHTML = LANGUAGES.map((l) => `
+    <button class="lang-option ${l.code === current.code ? "selected" : ""}" data-code="${l.code}" type="button">
+      <span style="font-size:22px">${l.flag}</span>
+      <span>${l.name}</span>
+    </button>
+  `).join("");
+
+  document.querySelectorAll(".lang-option").forEach((btn) => {
+    btn.onclick = () => {
+      const chosen = LANGUAGES.find((l) => l.code === btn.dataset.code);
+      if (chosen) {
+        if (pickingTarget === "src") {
+          if (chosen.code === dst.code) dst = src;
+          src = chosen;
+        } else {
+          if (chosen.code === src.code) src = dst;
+          dst = chosen;
+        }
+        saveState();
+        render();
+      }
+      $("langModal").classList.add("hidden");
+    };
+  });
+
+  $("langModal").classList.remove("hidden");
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll("nav button").forEach((btn) => {
+    btn.classList.toggle("on", btn.dataset.tab === tabName);
+  });
+  $("view-translate").classList.toggle("hidden", tabName !== "translate");
+  $("view-favorites").classList.toggle("hidden", tabName !== "favorites");
+  $("view-history").classList.toggle("hidden", tabName !== "history");
+  $("view-profile").classList.toggle("hidden", tabName !== "profile");
+}
+
+// =========================================================================
+// EVENT LISTENERS
+// =========================================================================
+
+$("go").onclick = runTranslation;
+
+$("input").addEventListener("input", updateClearButton);
+$("input").addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    runTranslation();
+  }
+});
+
+$("clearInput").onclick = () => {
+  $("input").value = "";
+  updateClearButton();
+  $("input").focus();
+};
+
+$("focusKeyboard").onclick = () => $("input").focus();
+
+$("swap").onclick = () => {
+  [src, dst] = [dst, src];
+  $("swap").classList.toggle("spin");
+  const prevDstText = !$("r1Text").classList.contains("placeholder") ? $("r1Text").textContent : "";
+  if (prevDstText) {
+    $("input").value = prevDstText;
+  }
+  saveState();
+  render();
+};
+
+$("pickSrc").onclick = () => openLanguageModal("src");
+$("openLangHeader").onclick = () => openLanguageModal("src");
+$("pickDst").onclick = () => openLanguageModal("dst");
+$("closeLangModal").onclick = () => $("langModal").classList.add("hidden");
+
+// Voice Controls
+$("micBtn").onclick = startVoiceRecording;
+$("voicePauseBtn").onclick = togglePauseVoice;
+$("voiceCancelBtn").onclick = cancelVoiceRecording;
+$("voiceDoneBtn").onclick = finishVoiceRecording;
+
+$("voiceModePill").onclick = () => {
+  voiceMode = voiceMode === "live" ? "gemini-audio" : "live";
+  saveState();
+  render();
+  toast(voiceMode === "live" ? "Switched to Continuous Live Mic" : "Switched to Gemini AI Audio Recorder");
+};
+
+// Copy & Text-to-Speech
+document.querySelectorAll(".copy").forEach((btn) => {
+  btn.onclick = async () => {
+    const el = $(btn.dataset.target);
+    if (el.classList.contains("placeholder")) return;
+    try {
+      await navigator.clipboard.writeText(el.textContent);
+      toast("Copied to clipboard");
+    } catch {
+      toast("Copy unavailable");
+    }
+  };
+});
+
+document.querySelectorAll(".speak").forEach((btn) => {
+  btn.onclick = () => {
+    if (!("speechSynthesis" in window)) {
+      toast("Text-to-speech not supported");
+      return;
+    }
+    const isDst = btn.dataset.target === "dst";
+    const textEl = $(isDst ? "r1Text" : "r2Text");
+    if (textEl.classList.contains("placeholder")) return;
+
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(textEl.textContent);
+    u.lang = (isDst ? dst : src).speech;
+    speechSynthesis.speak(u);
+  };
+});
+
+// Favorites & History Actions
+$("favCurrent").onclick = () => {
+  if (!currentResult) {
+    toast("Translate something first");
+    return;
+  }
+  const idx = favorites.findIndex((f) => f.s === currentResult.s && f.d === currentResult.d);
+  if (idx >= 0) {
+    favorites.splice(idx, 1);
+    toast("Removed from favorites");
+  } else {
+    favorites.unshift(currentResult);
+    toast("Saved to favorites");
+  }
+  saveState();
+  render();
+};
+
+$("seeAllHist").onclick = () => switchTab("history");
+
+$("clearHistoryBtn").onclick = () => {
+  history = [];
+  saveState();
+  render();
+  toast("History cleared");
+};
+
+// Settings & Profile
+$("openSettings").onclick = () => {
+  $("settingsModal").classList.remove("hidden");
+};
+$("closeSettingsModal").onclick = () => $("settingsModal").classList.add("hidden");
+
+$("saveSettingsBtn").onclick = () => {
+  voiceMode = $("modalVoiceMode").value;
+  tone = $("modalTone").value;
+  saveState();
+  render();
+  $("settingsModal").classList.add("hidden");
+  toast("Settings saved");
+};
+
+$("profileVoiceMode").onchange = (e) => {
+  voiceMode = e.target.value;
+  saveState();
+  render();
+};
+
+$("toneSelect").onchange = (e) => {
+  tone = e.target.value;
+  saveState();
+  render();
+};
+
+$("autoTranslateVoice").onchange = (e) => {
+  autoTranslateVoice = e.target.checked;
+  saveState();
+};
+
+// Bottom Nav Tabs
+document.querySelectorAll("nav button").forEach((btn) => {
+  btn.onclick = () => switchTab(btn.dataset.tab);
+});
+
+// Close Modals on Backdrop Click
+[$("langModal"), $("settingsModal")].forEach((modal) => {
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) modal.classList.add("hidden");
+  });
+});
+
+// =========================================================================
+// LIVE MEETING MODE
+// Keeps listening and translates phrase by phrase, so you can follow a
+// conversation as it happens. No button to press between sentences.
+// =========================================================================
+
+const LIVE_MAX_PARALLEL = 2;        // translations in flight at once
+const LIVE_BACKOFF_MS = 15000;      // wait after the translation limit is hit
+const LIVE_CHUNK_MS = 6000;         // clip length when the browser has no live speech
+const LIVE_SILENCE_LEVEL = 0.012;   // clips quieter than this are skipped
+const LIVE_PROVISIONAL_MIN = 25;    // without on-device translation: translate a phrase early once it is this long
+const LIVE_PROVISIONAL_GAP = 2000;
+// Chrome's built-in translator runs on the device: instant, free and with no limit.
+// It gives the immediate draft; Gemini then polishes each finished phrase.
+const LIVE_LOCAL_CODES = { en: "en", "zh-TW": "zh-Hant", ja: "ja", ko: "ko", es: "es", fr: "fr", de: "de", vi: "vi", th: "th" };
+
+let liveOn = false;
+let livePaused = false;
+let liveEngine = null;              // "speech" (browser recognition) or "chunks" (short clips to Gemini)
+let liveSpeechBroken = false;
+let liveRec = null;
+let liveRecStartedAt = 0;
+let liveQuickStops = 0;
+let liveSegments = [];
+let liveSegId = 0;
+let livePending = [];
+let liveInFlight = 0;
+let liveBackoffUntil = 0;
+let liveBackoffTimer = null;
+let liveInterim = "";
+let liveProvSeq = 0;
+let liveProvAt = 0;
+let liveProvLen = 0;
+let liveTimerId = null;
+let liveSeconds = 0;
+let liveWakeLock = null;
+let liveLocal = null;               // on-device translator for the current language pair
+let liveLocalKey = "";
+let liveLocalGen = 0;
+let liveLocalBusy = false;
+let liveLocalNext = null;
+// clip engine
+let liveStream = null;
+let liveChunkRecorder = null;
+let liveChunkTimer = null;
+let liveAudioCtx = null;
+let liveLevelTimer = null;
+let liveChunkPeak = 0;
+let liveChunkQueue = 0;
+
+function setLiveStatus(text, state) {
+  $("liveStatusText").textContent = text;
+  $("liveStatus").dataset.state = state || "on";
+}
+
+function updateLiveLangs() {
+  $("liveLangs").textContent = `${src.name} → ${dst.name}`;
+}
+
+function setLiveBadge(text) {
+  $("liveBadge").textContent = text;
+  $("liveBadge").classList.toggle("hidden", !text);
+}
+
+// ---- Instant drafts from the browser's own translator ---------------------
+async function setupLiveLocal() {
+  const key = `${src.code}>${dst.code}`;
+  if (liveLocal && liveLocalKey === key) return;
+  const gen = ++liveLocalGen;
+  if (liveLocal) {
+    try { liveLocal.destroy(); } catch {}
+  }
+  liveLocal = null;
+  liveLocalKey = "";
+  setLiveBadge("");
+  if (!("Translator" in self)) return;
+
+  const options = {
+    sourceLanguage: LIVE_LOCAL_CODES[src.code],
+    targetLanguage: LIVE_LOCAL_CODES[dst.code]
+  };
+  try {
+    const availability = await self.Translator.availability(options);
+    if (gen !== liveLocalGen || availability === "unavailable") return;
+    if (availability !== "available") setLiveBadge("Getting instant translation…");
+    const translator = await self.Translator.create({
+      ...options,
+      monitor(m) {
+        m.addEventListener("downloadprogress", (e) => {
+          if (gen === liveLocalGen && e.loaded < 1) {
+            setLiveBadge(`Getting instant translation ${Math.round((e.loaded || 0) * 100)}%`);
+          }
+        });
+      }
+    });
+    if (gen !== liveLocalGen) {
+      try { translator.destroy(); } catch {}
+      return;
+    }
+    liveLocal = translator;
+    liveLocalKey = key;
+    setLiveBadge("Instant");
+  } catch {
+    if (gen === liveLocalGen) setLiveBadge("");
+  }
+}
+
+// Translate the words heard so far, again and again as the sentence grows.
+function queueLiveDraft(text) {
+  if (!liveLocal) return;
+  liveLocalNext = text;
+  if (!liveLocalBusy) runLiveDraft();
+}
+
+async function runLiveDraft() {
+  liveLocalBusy = true;
+  while (liveLocalNext !== null && liveLocal) {
+    const text = liveLocalNext;
+    liveLocalNext = null;
+    const phrase = liveProvSeq;
+    try {
+      const out = text.trim() ? await liveLocal.translate(text) : "";
+      if (phrase === liveProvSeq && liveInterim.trim()) $("liveNowDst").textContent = out;
+    } catch {
+      /* keep the last draft */
+    }
+  }
+  liveLocalBusy = false;
+}
+
+function scrollLiveFeed() {
+  const feed = $("liveFeed");
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function setLiveNow(srcText, dstText) {
+  $("liveNowSrc").textContent = srcText;
+  $("liveNowDst").textContent = dstText || "";
+}
+
+function addLiveSegment(text, knownTranslation) {
+  const clean = String(text || "").trim();
+  if (!clean) return;
+
+  const el = document.createElement("div");
+  el.className = "live-seg";
+  const dstEl = document.createElement("div");
+  dstEl.className = "live-seg-dst pending";
+  dstEl.textContent = "…";
+  const srcEl = document.createElement("div");
+  srcEl.className = "live-seg-src";
+  srcEl.textContent = clean;
+  el.append(dstEl, srcEl);
+  $("liveFeed").append(el);
+  $("liveEmpty").classList.add("hidden");
+
+  const seg = { id: ++liveSegId, src: clean, dst: "", from: src.code, to: dst.code, el, dstEl, srcEl };
+  liveSegments.push(seg);
+
+  if (knownTranslation) {
+    seg.dst = knownTranslation;
+    dstEl.textContent = knownTranslation;
+    dstEl.classList.remove("pending");
+  } else {
+    if (liveLocal) {
+      liveLocal.translate(clean).then((out) => {
+        if (!seg.dst && out && seg.src === clean) {
+          seg.draft = out;
+          dstEl.textContent = out;
+          dstEl.classList.remove("pending", "failed");
+          dstEl.classList.add("draft");
+          scrollLiveFeed();
+        }
+      }).catch(() => {});
+    }
+    livePending.push(seg);
+    pumpLive();
+  }
+  scrollLiveFeed();
+}
+
+function pumpLive() {
+  if (!livePending.length) return;
+  const wait = liveBackoffUntil - Date.now();
+  if (wait > 0) {
+    clearTimeout(liveBackoffTimer);
+    liveBackoffTimer = setTimeout(pumpLive, wait + 50);
+    return;
+  }
+
+  while (liveInFlight < LIVE_MAX_PARALLEL && livePending.length) {
+    // Falling behind: fold the waiting phrases into one request to catch up.
+    if (livePending.length > 2) {
+      const first = livePending[0];
+      const rest = livePending.slice(1).filter((s) => s.from === first.from && s.to === first.to);
+      if (rest.length) {
+        const drafts = [first, ...rest].map((s) => s.draft).filter(Boolean);
+        first.src = [first.src, ...rest.map((s) => s.src)].join(" ");
+        first.srcEl.textContent = first.src;
+        if (drafts.length) {
+          first.draft = drafts.join(" ");
+          first.dstEl.textContent = first.draft;
+        }
+        rest.forEach((s) => s.el.remove());
+        liveSegments = liveSegments.filter((s) => !rest.includes(s));
+        livePending = livePending.filter((s) => !rest.includes(s));
+      }
+    }
+    translateLiveSegment(livePending.shift());
+  }
+}
+
+function translateLiveSegment(seg) {
+  liveInFlight += 1;
+  const index = liveSegments.indexOf(seg);
+  const previous = index > 0 ? liveSegments[index - 1] : null;
+
+  callTranslateApi({
+    mode: "live",
+    text: seg.src.slice(0, 2000),
+    from: seg.from,
+    to: seg.to,
+    tone,
+    context: previous && previous.from === seg.from ? previous.src.slice(-300) : ""
+  })
+    .then((data) => {
+      seg.dst = data.translation || "";
+      seg.dstEl.textContent = seg.dst || seg.draft || "(no translation)";
+      seg.dstEl.classList.remove("pending", "failed", "draft");
+      if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
+        setLiveStatus(liveEngine === "chunks" ? "Listening (AI Audio, a few seconds behind)" : "Listening — translating as people speak", "on");
+      }
+    })
+    .catch((err) => {
+      if (err && err.status === 429) {
+        // Out of quota for the moment: keep the words, try again shortly.
+        liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
+        livePending.push(seg);
+        livePending.sort((a, b) => a.id - b.id); // keep phrases in spoken order
+        setLiveStatus(
+          liveLocal
+            ? "Gemini limit reached. Instant translation continues; polishing resumes shortly."
+            : "Translation limit reached. Still listening; translations resume shortly.",
+          "warn"
+        );
+        return;
+      }
+      if (seg.draft) return; // keep the instant translation on screen
+      seg.dstEl.textContent = (err && err.message) || "Translation failed";
+      seg.dstEl.classList.remove("pending");
+      seg.dstEl.classList.add("failed");
+    })
+    .finally(() => {
+      liveInFlight -= 1;
+      scrollLiveFeed();
+      pumpLive();
+    });
+}
+
+// A long sentence with no pause would show nothing until it ends, so translate
+// what has been heard so far and show it in the "now" line.
+function maybeTranslateInterim() {
+  if (!liveOn || livePaused || liveEngine !== "speech") return;
+  if (liveLocal) return; // the on-device translator already covers this, instantly
+  const heard = liveInterim.trim();
+  if (heard.length < LIVE_PROVISIONAL_MIN) return;
+  if (Date.now() - liveProvAt < LIVE_PROVISIONAL_GAP) return;
+  if (heard.length - liveProvLen < 12) return;
+  if (liveInFlight >= LIVE_MAX_PARALLEL || livePending.length || Date.now() < liveBackoffUntil) return;
+
+  const seq = ++liveProvSeq;
+  liveProvAt = Date.now();
+  liveProvLen = heard.length;
+  const last = liveSegments[liveSegments.length - 1];
+  callTranslateApi({
+    mode: "live",
+    text: heard.slice(0, 2000),
+    from: src.code,
+    to: dst.code,
+    tone,
+    context: last ? last.src.slice(-300) : ""
+  })
+    .then((data) => {
+      if (seq === liveProvSeq && liveInterim.trim()) {
+        $("liveNowDst").textContent = data.translation || "";
+      }
+    })
+    .catch((err) => {
+      if (err && err.status === 429) liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
+    });
+}
+
+// ---- Engine 1: the browser's live speech recognition (Chrome) -------------
+function startLiveSpeech() {
+  liveEngine = "speech";
+  liveQuickStops = 0;
+  const rec = new SpeechRecognition();
+  liveRec = rec;
+  rec.lang = src.speech;
+  rec.continuous = true;
+  rec.interimResults = true;
+
+  rec.onstart = () => {
+    liveRecStartedAt = Date.now();
+    if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
+      setLiveStatus("Listening — translating as people speak", "on");
+    }
+  };
+
+  rec.onresult = (event) => {
+    if (rec !== liveRec) return;
+    liveQuickStops = 0;
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const piece = event.results[i][0].transcript;
+      if (event.results[i].isFinal) {
+        liveProvSeq += 1; // drop any early translation of this phrase
+        liveProvLen = 0;
+        addLiveSegment(piece);
+      } else {
+        interim += piece;
+      }
+    }
+    liveInterim = interim;
+    if (interim) {
+      $("liveNowSrc").textContent = interim;
+      queueLiveDraft(interim);
+    } else {
+      setLiveNow("Listening…", "");
+    }
+  };
+
+  rec.onerror = (event) => {
+    if (rec !== liveRec) return;
+    const error = event.error;
+    if (error === "no-speech" || error === "aborted") return;
+    if (error === "not-allowed") {
+      stopLiveEngines();
+      livePaused = true;
+      $("livePause").textContent = "Resume";
+      setLiveStatus("Microphone is blocked. Allow the mic for this site, then tap Resume.", "warn");
+      return;
+    }
+    if (error === "audio-capture") {
+      stopLiveEngines();
+      livePaused = true;
+      $("livePause").textContent = "Resume";
+      setLiveStatus("No microphone was found.", "warn");
+      return;
+    }
+    // network, service-not-allowed, language-not-supported: no live speech here
+    switchLiveToChunks();
+  };
+
+  rec.onend = () => {
+    if (rec !== liveRec || !liveOn || livePaused) return;
+    // Chrome stops after a few seconds of silence: start again straight away.
+    liveQuickStops = Date.now() - liveRecStartedAt < 1500 ? liveQuickStops + 1 : 0;
+    if (liveQuickStops >= 3) {
+      switchLiveToChunks();
+      return;
+    }
+    liveRecStartedAt = Date.now();
+    try {
+      rec.start();
+    } catch {
+      setTimeout(() => {
+        if (rec === liveRec && liveOn && !livePaused) {
+          try { rec.start(); } catch {}
+        }
+      }, 200);
+    }
+  };
+
+  liveRecStartedAt = Date.now();
+  try {
+    rec.start();
+  } catch {
+    switchLiveToChunks();
+  }
+}
+
+function switchLiveToChunks() {
+  liveSpeechBroken = true;
+  stopLiveEngines();
+  if (liveOn && !livePaused) startLiveChunks();
+}
+
+// ---- Engine 2: short clips sent to Gemini (any browser) -------------------
+async function startLiveChunks() {
+  liveEngine = "chunks";
+  setLiveStatus("Starting microphone…", "on");
+  try {
+    liveStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    livePaused = true;
+    $("livePause").textContent = "Resume";
+    setLiveStatus("Microphone is blocked or unavailable. Allow the mic, then tap Resume.", "warn");
+    return;
+  }
+  if (!liveOn || livePaused || liveEngine !== "chunks") {
+    liveStream.getTracks().forEach((t) => t.stop());
+    liveStream = null;
+    return;
+  }
+
+  // Measure loudness so silent clips are not sent.
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    liveAudioCtx = new AudioCtx();
+    const analyser = liveAudioCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    liveAudioCtx.createMediaStreamSource(liveStream).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    liveLevelTimer = setInterval(() => {
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      liveChunkPeak = Math.max(liveChunkPeak, Math.sqrt(sum / samples.length));
+    }, 100);
+  } catch {
+    liveAudioCtx = null; // no loudness check: every clip is sent
+  }
+
+  setLiveStatus("Listening (AI Audio, a few seconds behind)", "on");
+  setLiveNow("Listening… translations arrive every few seconds.", "");
+  recordLiveChunk();
+}
+
+function recordLiveChunk() {
+  if (!liveOn || livePaused || liveEngine !== "chunks" || !liveStream) return;
+  let recorder;
+  try {
+    recorder = new MediaRecorder(liveStream, { audioBitsPerSecond: 32000 });
+  } catch {
+    recorder = new MediaRecorder(liveStream);
+  }
+  liveChunkRecorder = recorder;
+  liveChunkPeak = 0;
+  const pieces = [];
+  recorder.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) pieces.push(e.data);
+  };
+  recorder.onstop = () => {
+    const peak = liveChunkPeak;
+    recordLiveChunk(); // start the next clip before handling this one
+    const blob = new Blob(pieces, { type: recorder.mimeType || "audio/webm" });
+    const loudEnough = !liveAudioCtx || peak >= LIVE_SILENCE_LEVEL;
+    if (liveOn && blob.size > 1500 && loudEnough) sendLiveChunk(blob);
+  };
+  recorder.start();
+  liveChunkTimer = setTimeout(() => {
+    if (recorder.state !== "inactive") recorder.stop();
+  }, LIVE_CHUNK_MS);
+}
+
+async function sendLiveChunk(blob) {
+  if (Date.now() < liveBackoffUntil || liveChunkQueue >= 3) return; // too far behind: skip this clip
+  liveChunkQueue += 1;
+  const from = src;
+  const to = dst;
+  try {
+    const res = await transcribeAndTranslateAudio(blob, from, to);
+    const transcript = String(res.transcript || "").trim();
+    const translation = String(res.translation || "").trim();
+    if (liveOn && transcript && translation) {
+      addLiveSegment(transcript, translation);
+      const seg = liveSegments[liveSegments.length - 1];
+      seg.from = from.code;
+      seg.to = to.code;
+    }
+    if (liveOn && !livePaused) setLiveStatus("Listening (AI Audio, a few seconds behind)", "on");
+  } catch (err) {
+    if (err && err.status === 429) {
+      liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
+      setLiveStatus("Translation limit reached. Still listening; translations resume shortly.", "warn");
+    }
+  } finally {
+    liveChunkQueue -= 1;
+  }
+}
+
+// ---- Shared controls -------------------------------------------------------
+function stopLiveEngines() {
+  const rec = liveRec;
+  liveRec = null;
+  if (rec) {
+    try { rec.abort(); } catch {}
+  }
+  clearTimeout(liveChunkTimer);
+  clearInterval(liveLevelTimer);
+  const recorder = liveChunkRecorder;
+  liveChunkRecorder = null;
+  if (recorder && recorder.state !== "inactive") {
+    recorder.onstop = null;
+    try { recorder.stop(); } catch {}
+  }
+  if (liveStream) {
+    liveStream.getTracks().forEach((t) => t.stop());
+    liveStream = null;
+  }
+  if (liveAudioCtx) {
+    try { liveAudioCtx.close(); } catch {}
+    liveAudioCtx = null;
+  }
+  liveInterim = "";
+  liveProvSeq += 1;
+}
+
+function startLiveEngine() {
+  if (SpeechRecognition && !liveSpeechBroken) {
+    startLiveSpeech();
+  } else {
+    startLiveChunks();
+  }
+}
+
+async function keepScreenOn() {
+  try {
+    if ("wakeLock" in navigator) liveWakeLock = await navigator.wakeLock.request("screen");
+  } catch {
+    liveWakeLock = null;
+  }
+}
+
+function openLive() {
+  if (liveOn) return;
+  if (isRecording) {
+    toast("Finish the current recording first");
+    return;
+  }
+  liveOn = true;
+  livePaused = false;
+  liveSeconds = 0;
+  $("liveTimer").textContent = "00:00";
+  $("livePause").textContent = "Pause";
+  updateLiveLangs();
+  setLiveNow("Waiting for speech…", "");
+  setLiveStatus("Starting…", "on");
+  $("liveScreen").classList.remove("hidden");
+  clearInterval(liveTimerId);
+  let half = 0;
+  liveTimerId = setInterval(() => {
+    half += 1;
+    if (half % 2 === 0 && !livePaused) {
+      liveSeconds += 1;
+      $("liveTimer").textContent = formatTimer(liveSeconds);
+    }
+    maybeTranslateInterim();
+  }, 500);
+  keepScreenOn();
+  setupLiveLocal();
+  startLiveEngine();
+}
+
+function closeLive() {
+  liveOn = false;
+  livePaused = false;
+  clearInterval(liveTimerId);
+  clearTimeout(liveBackoffTimer);
+  stopLiveEngines();
+  if (liveWakeLock) {
+    try { liveWakeLock.release(); } catch {}
+    liveWakeLock = null;
+  }
+  $("liveScreen").classList.add("hidden");
+}
+
+function toggleLivePause() {
+  if (!liveOn) return;
+  livePaused = !livePaused;
+  $("livePause").textContent = livePaused ? "Resume" : "Pause";
+  if (livePaused) {
+    stopLiveEngines();
+    setLiveStatus("Paused", "paused");
+    setLiveNow("Paused. Tap Resume to keep listening.", "");
+  } else {
+    setLiveNow("Waiting for speech…", "");
+    setLiveStatus("Starting…", "on");
+    startLiveEngine();
+  }
+}
+
+function swapLiveLanguages() {
+  [src, dst] = [dst, src];
+  saveState();
+  render();
+  updateLiveLangs();
+  if (liveOn) setupLiveLocal();
+  if (liveOn && !livePaused) {
+    stopLiveEngines();
+    setLiveNow("Waiting for speech…", "");
+    startLiveEngine();
+  }
+}
+
+function copyLiveTranscript() {
+  const text = liveSegments
+    .map((s) => `${s.src}\n→ ${s.dst || s.draft || "(not translated)"}`)
+    .join("\n\n");
+  if (!text) {
+    toast("Nothing to copy yet");
+    return;
+  }
+  navigator.clipboard.writeText(text).then(
+    () => toast("Transcript copied"),
+    () => toast("Copy unavailable")
+  );
+}
+
+function clearLiveTranscript() {
+  liveSegments.forEach((s) => s.el.remove());
+  liveSegments = [];
+  livePending = [];
+  $("liveEmpty").classList.remove("hidden");
+}
+
+$("openLive").onclick = openLive;
+$("liveClose").onclick = closeLive;
+$("livePause").onclick = toggleLivePause;
+$("liveSwap").onclick = swapLiveLanguages;
+$("liveCopy").onclick = copyLiveTranscript;
+$("liveClear").onclick = clearLiveTranscript;
+
+// Coming back to the tab: make sure the screen stays on again.
+document.addEventListener("visibilitychange", () => {
+  if (liveOn && document.visibilityState === "visible") keepScreenOn();
+});
+
+render();

@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AI Translator</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="app">
+  <header>
+    <button class="icon-btn" id="openLangHeader" aria-label="Choose languages">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20M12 2a15 15 0 0 0 0 20"/></svg>
+    </button>
+    <div class="title-wrap">
+      <h1>Translator</h1>
+      <span class="ai-badge">AI</span>
+    </div>
+    <button class="icon-btn dark" id="openSettings" aria-label="Settings">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+  </header>
+
+  <!-- VIEW: TRANSLATE -->
+  <main id="view-translate">
+    <div class="lang-row">
+      <button class="lang" id="pickSrc" type="button">
+        <span class="flag" id="srcFlag">🇬🇧</span>
+        <span class="lang-label" id="srcName">English</span>
+        <svg class="caret" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <button class="swap" id="swap" aria-label="Swap languages" type="button">
+        <svg viewBox="0 0 24 24"><path d="M7 4 3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7"/></svg>
+      </button>
+      <button class="lang" id="pickDst" type="button">
+        <span class="flag" id="dstFlag">🇹🇼</span>
+        <span class="lang-label" id="dstName">中文 (繁體)</span>
+        <svg class="caret" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+    </div>
+
+    <button class="live-entry" id="openLive" type="button">
+      <span class="live-dot"></span>
+      <span>
+        <strong>Live meeting mode</strong>
+        <small>Keeps listening and translates as people speak</small>
+      </span>
+      <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+    </button>
+
+    <div class="input-card" id="inputCard">
+      <div class="textarea-wrap">
+        <textarea id="input" placeholder="Type or tap mic to speak at your own pace..." aria-label="Text to translate"></textarea>
+        <button class="clear-btn hidden" id="clearInput" aria-label="Clear text" type="button">
+          <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <!-- Patient Voice Recording Panel -->
+      <div class="voice-panel hidden" id="voicePanel" role="region" aria-label="Voice recording controls">
+        <div class="voice-top">
+          <span class="rec-dot" id="recDot"></span>
+          <span class="voice-status" id="voiceStatus">Listening — pause anytime to think</span>
+          <span class="voice-timer" id="voiceTimer">00:00</span>
+        </div>
+        <div class="waveform" id="waveform" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span><span></span>
+          <span></span><span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <div class="voice-interim" id="voiceInterim">Speak naturally. We won't cut you off when you pause...</div>
+        <div class="voice-actions">
+          <button class="v-btn secondary" id="voicePauseBtn" type="button">Pause</button>
+          <button class="v-btn cancel" id="voiceCancelBtn" type="button">Cancel</button>
+          <button class="v-btn done" id="voiceDoneBtn" type="button">Done Speaking</button>
+        </div>
+      </div>
+
+      <div class="tools" id="inputTools">
+        <button class="icon-btn" id="focusKeyboard" aria-label="Focus keyboard" title="Type text" type="button">
+          <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15.5h6"/></svg>
+        </button>
+        <span class="sep"></span>
+        <button class="mic-btn" id="micBtn" aria-label="Start patient voice recording" title="Patient voice input (never stops mid-pause)" type="button">
+          <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
+        </button>
+        <button class="mode-pill" id="voiceModePill" title="Switch between Continuous Live Mic and Gemini Audio Recording" type="button">
+          Live Mic
+        </button>
+        <button class="translate-btn" id="go" type="button">
+          <span id="goLabel">Translate</span>
+          <svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Results Card -->
+    <div class="results">
+      <div class="res">
+        <div class="res-head">
+          <span class="flag" id="r1Flag">🇹🇼</span>
+          <span id="r1Name">中文 (繁體)</span>
+          <span class="actions">
+            <button class="icon-btn fav-btn" id="favCurrent" aria-label="Save to favorites" title="Favorite" type="button">
+              <svg viewBox="0 0 24 24"><path d="m12 2 3 6.5 7 .8-5.2 4.8 1.4 7L12 17.6 5.8 21l1.4-7L2 9.3l7-.8z"/></svg>
+            </button>
+            <span class="sep"></span>
+            <button class="icon-btn speak" data-target="dst" aria-label="Listen to translation" type="button">
+              <svg viewBox="0 0 24 24" class="fill-icon"><path d="M3 9v6h4l5 4V5L7 9z"/><path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14"/></svg>
+            </button>
+            <span class="sep"></span>
+            <button class="icon-btn copy" data-target="r1Text" aria-label="Copy translation" type="button">
+              <svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+            </button>
+          </span>
+        </div>
+        <p class="res-text placeholder" id="r1Text">請輸入要翻譯的內容...</p>
+        <p class="res-note hidden" id="r1Note"></p>
+      </div>
+
+      <div class="res">
+        <div class="res-head">
+          <span class="flag" id="r2Flag">🇬🇧</span>
+          <span id="r2Name">English</span>
+          <span class="actions">
+            <button class="icon-btn speak" data-target="src" aria-label="Listen to source" type="button">
+              <svg viewBox="0 0 24 24" class="fill-icon"><path d="M3 9v6h4l5 4V5L7 9z"/><path d="M16 8a5 5 0 0 1 0 8M19 5a9 9 0 0 1 0 14"/></svg>
+            </button>
+            <span class="sep"></span>
+            <button class="icon-btn copy" data-target="r2Text" aria-label="Copy source" type="button">
+              <svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+            </button>
+          </span>
+        </div>
+        <p class="res-text placeholder" id="r2Text">Please enter the text to be translated...</p>
+      </div>
+    </div>
+
+    <!-- Recent History -->
+    <div class="hist-head">
+      <span class="icon-btn static-icon">
+        <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg>
+      </span>
+      <h2>Translation History</h2>
+      <a id="seeAllHist">See All <svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></a>
+    </div>
+    <div id="historyPreview"></div>
+  </main>
+
+  <!-- VIEW: FAVORITES -->
+  <section id="view-favorites" class="hidden">
+    <div class="section-header">
+      <h2>Saved Favorites</h2>
+      <span class="count-pill" id="favCount">0</span>
+    </div>
+    <div id="favoritesList"></div>
+  </section>
+
+  <!-- VIEW: FULL HISTORY -->
+  <section id="view-history" class="hidden">
+    <div class="section-header">
+      <h2>All History</h2>
+      <button class="text-danger-btn" id="clearHistoryBtn" type="button">Clear All</button>
+    </div>
+    <div id="historyFullList"></div>
+  </section>
+
+  <!-- VIEW: PROFILE & VOICE SETTINGS -->
+  <section id="view-profile" class="hidden">
+    <div class="profile-card">
+      <div class="avatar">AI</div>
+      <div>
+        <h2>Voice &amp; AI Preferences</h2>
+        <p class="muted-sub">Configure patient voice capture and translation style</p>
+      </div>
+    </div>
+
+    <div class="setting-group">
+      <label class="setting-row">
+        <div>
+          <strong>Voice Capture Mode</strong>
+          <p>Live Mic streams words continuously; Gemini Audio records until you press Done.</p>
+        </div>
+        <select id="profileVoiceMode">
+          <option value="live">Continuous Live Mic</option>
+          <option value="gemini-audio">Gemini Audio Recording</option>
+        </select>
+      </label>
+
+      <label class="setting-row">
+        <div>
+          <strong>Translation Tone</strong>
+          <p>Guides AI phrasing and nuance</p>
+        </div>
+        <select id="toneSelect">
+          <option value="natural">Natural &amp; Conversational</option>
+          <option value="polite">Polite &amp; Formal</option>
+          <option value="casual">Casual &amp; Friendly</option>
+        </select>
+      </label>
+
+      <label class="setting-row">
+        <div>
+          <strong>Auto-Translate After Voice</strong>
+          <p>Automatically translate as soon as you tap "Done Speaking"</p>
+        </div>
+        <input type="checkbox" id="autoTranslateVoice" checked>
+      </label>
+    </div>
+  </section>
+</div>
+
+<!-- Bottom Navigation -->
+<nav>
+  <button class="on" data-tab="translate" type="button">
+    <svg viewBox="0 0 24 24"><path d="M12 3 2 12h3v9h5v-6h4v6h5v-9h3z"/></svg>
+    Translate
+  </button>
+  <button data-tab="favorites" type="button">
+    <svg viewBox="0 0 24 24"><path d="m12 2 3 6.5 7 .8-5.2 4.8 1.4 7L12 17.6 5.8 21l1.4-7L2 9.3l7-.8z"/></svg>
+    Favorites
+  </button>
+  <button data-tab="history" type="button">
+    <svg viewBox="0 0 24 24" class="stroke-nav"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></svg>
+    History
+  </button>
+  <button data-tab="profile" type="button">
+    <svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4.5"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z"/></svg>
+    Profile
+  </button>
+</nav>
+
+<!-- Language Picker Modal -->
+<div class="modal-backdrop hidden" id="langModal">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h3 id="langModalTitle">Select Language</h3>
+      <button class="icon-btn" id="closeLangModal" aria-label="Close" type="button">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="lang-list" id="langList"></div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-backdrop hidden" id="settingsModal">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h3>AI &amp; Voice Settings</h3>
+      <button class="icon-btn" id="closeSettingsModal" aria-label="Close" type="button">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-desc">
+        <strong>Patient Voice Mode</strong> prevents premature cutoffs when you pause to think.
+      </p>
+      <div class="modal-field">
+        <label for="modalVoiceMode">Default Microphone Mode</label>
+        <select id="modalVoiceMode">
+          <option value="live">Continuous Live Mic (Auto-recovers from pauses)</option>
+          <option value="gemini-audio">Gemini Audio Recorder (Full recording until Done)</option>
+        </select>
+      </div>
+      <div class="modal-field">
+        <label for="modalTone">AI Translation Style</label>
+        <select id="modalTone">
+          <option value="natural">Natural &amp; Conversational</option>
+          <option value="polite">Polite &amp; Formal</option>
+          <option value="casual">Casual &amp; Friendly</option>
+        </select>
+      </div>
+      <button class="v-btn done full-width" id="saveSettingsBtn" type="button">Save Settings</button>
+    </div>
+  </div>
+</div>
+
+<!-- Live meeting mode -->
+<div class="live-screen hidden" id="liveScreen" role="dialog" aria-label="Live meeting translation">
+  <div class="live-inner">
+    <div class="live-head">
+      <button class="icon-btn dark" id="liveClose" aria-label="Close live mode" type="button">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+      <div class="live-title">
+        <strong>Live</strong>
+        <span id="liveLangs">English → 中文 (繁體)</span>
+      </div>
+      <span class="live-badge hidden" id="liveBadge"></span>
+      <span class="live-timer" id="liveTimer">00:00</span>
+    </div>
+    <div class="live-status" id="liveStatus" data-state="on">
+      <span class="rec-dot"></span>
+      <span id="liveStatusText">Starting…</span>
+    </div>
+    <div class="live-feed" id="liveFeed" aria-live="polite">
+      <div class="live-empty" id="liveEmpty">Put the device near whoever is speaking. Each phrase appears here with its translation a moment after it is said.</div>
+    </div>
+    <div class="live-now">
+      <div class="live-now-dst" id="liveNowDst"></div>
+      <div class="live-now-src" id="liveNowSrc">Waiting for speech…</div>
+    </div>
+    <div class="live-actions">
+      <button class="v-btn secondary" id="livePause" type="button">Pause</button>
+      <button class="v-btn secondary" id="liveSwap" type="button">Swap languages</button>
+      <button class="v-btn cancel" id="liveCopy" type="button">Copy all</button>
+      <button class="v-btn cancel" id="liveClear" type="button">Clear</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
