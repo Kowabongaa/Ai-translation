@@ -60,6 +60,9 @@ let tone = localStorage.getItem("tr_tone") || "natural";
 let autoTranslateVoice = localStorage.getItem("tr_auto_voice") !== "false";
 let currentResult = null;
 let pickingTarget = "src";
+// "gemini": most natural. "device": Chrome's built-in translator, no key and no limits.
+let engine = localStorage.getItem("tr_engine") === "device" ? "device" : "gemini";
+const deviceTranslators = {};
 
 // Voice Recording State
 let isRecording = false;
@@ -91,6 +94,7 @@ function saveState() {
   localStorage.setItem("tr_favorites", JSON.stringify(favorites));
   localStorage.setItem("tr_voice_mode", voiceMode);
   localStorage.setItem("tr_tone", tone);
+  localStorage.setItem("tr_engine", engine);
   localStorage.setItem("tr_auto_voice", String(autoTranslateVoice));
 }
 
@@ -167,6 +171,7 @@ function render() {
   $("modalVoiceMode").value = voiceMode;
   $("toneSelect").value = tone;
   $("modalTone").value = tone;
+  $("modalEngine").value = engine;
   $("autoTranslateVoice").checked = autoTranslateVoice;
 
   updateClearButton();
@@ -260,6 +265,29 @@ function addHistory(s, d) {
   render();
 }
 
+// Translate with the browser's own translator (Chrome on a computer). It runs on
+// the device: no API key, no request limit. Returns null when it is not available.
+async function translateOnDevice(text, fromLang, toLang) {
+  if (!("Translator" in self)) return null;
+  const options = {
+    sourceLanguage: LIVE_LOCAL_CODES[fromLang.code],
+    targetLanguage: LIVE_LOCAL_CODES[toLang.code]
+  };
+  const key = `${options.sourceLanguage}>${options.targetLanguage}`;
+  try {
+    if (!deviceTranslators[key]) {
+      const availability = await self.Translator.availability(options);
+      if (availability === "unavailable") return null;
+      if (availability !== "available") toast("Getting the on-device translator ready...");
+      deviceTranslators[key] = await self.Translator.create(options);
+    }
+    const out = await deviceTranslators[key].translate(text);
+    return out ? String(out) : null;
+  } catch {
+    return null;
+  }
+}
+
 // Execute Translation
 async function runTranslation() {
   const text = $("input").value.trim();
@@ -270,12 +298,28 @@ async function runTranslation() {
 
   $("go").disabled = true;
   $("goLabel").textContent = "Translating...";
-  $("r1Text").textContent = "Translating with Gemini AI...";
+  $("r1Text").textContent = engine === "device" ? "Translating on this device..." : "Translating with Gemini AI...";
   $("r1Text").classList.add("placeholder");
   $("r1Note").classList.add("hidden");
 
   try {
-    const res = await translateWithGemini(text, src, dst);
+    let res = null;
+    if (engine === "device") {
+      const local = await translateOnDevice(text, src, dst);
+      if (local === null) {
+        throw new Error("On-device translation isn't available in this browser for these languages (it needs Chrome on a computer). Switch the engine to Gemini in Settings.");
+      }
+      res = { translation: local, note: "" };
+    } else {
+      try {
+        res = await translateWithGemini(text, src, dst);
+      } catch (geminiError) {
+        // Gemini's allowance is used up: translate on the device instead of failing.
+        const local = geminiError && geminiError.status === 429 ? await translateOnDevice(text, src, dst) : null;
+        if (local === null) throw geminiError;
+        res = { translation: local, note: "Gemini's limit is reached, so this was translated on your device." };
+      }
+    }
     $("r1Text").textContent = res.translation;
     $("r1Text").classList.remove("placeholder");
     $("r2Text").textContent = text;
@@ -806,6 +850,7 @@ $("closeSettingsModal").onclick = () => $("settingsModal").classList.add("hidden
 $("saveSettingsBtn").onclick = () => {
   voiceMode = $("modalVoiceMode").value;
   tone = $("modalTone").value;
+  engine = $("modalEngine").value === "device" ? "device" : "gemini";
   saveState();
   render();
   $("settingsModal").classList.add("hidden");
@@ -911,6 +956,7 @@ let liveMicPermission = "unknown";  // "granted" | "prompt" | "denied" | "unknow
 // cannot burn through the key's per-minute allowance. Finished phrases are sent
 // in batches (one request for several phrases) instead of one request each.
 const LIVE_PLANS = {
+  off: { label: "Off", perMinute: 0, batchEvery: Infinity }, // on-device translation only: no Gemini requests at all
   saver: { label: "Saver", perMinute: 6, batchEvery: 10000 },
   balanced: { label: "Balanced", perMinute: 12, batchEvery: 5000 },
   fast: { label: "Fast", perMinute: 60, batchEvery: 700 }
@@ -945,7 +991,18 @@ function liveCanSpend(share) {
 }
 
 function updateLiveMeter() {
-  $("liveMeter").textContent = `Gemini ${liveSpentThisMinute()}/${livePlan().perMinute} per min`;
+  $("liveMeter").textContent =
+    livePlanKey === "off" ? "Gemini off" : `Gemini ${liveSpentThisMinute()}/${livePlan().perMinute} per min`;
+}
+
+// With Gemini off, everything depends on the browser's own translator.
+function checkGeminiOff() {
+  if (!liveOn || livePlanKey !== "off") return;
+  if (liveLocal) {
+    if (liveHintAction === "gemini-on") setLiveHint("");
+    return;
+  }
+  setLiveHint("Gemini is off, and this browser has no on-device translator for these languages (it needs Chrome on a computer). Tap here to switch Gemini back on.", true, "gemini-on");
 }
 
 function liveSpend() {
@@ -958,20 +1015,48 @@ function updatePlanButton() {
   updateLiveMeter();
 }
 
-function cyclePlan() {
-  const order = ["saver", "balanced", "fast"];
-  livePlanKey = order[(order.indexOf(livePlanKey) + 1) % order.length];
+function setPlan(key) {
+  livePlanKey = key;
   livePlanChosen = true;
   try { localStorage.setItem("tr_live_plan", livePlanKey); } catch {}
   updatePlanButton();
+  if (key === "off") {
+    // Nothing more goes to Gemini: what the device translated is the translation.
+    clearTimeout(liveBackoffTimer);
+    livePending.forEach((seg) => finishWithoutGemini(seg));
+    livePending = [];
+    setLiveGuess("");
+    checkGeminiOff();
+  } else {
+    if (liveHintAction === "gemini-on") setLiveHint("");
+    pumpLive();
+  }
+}
+
+function cyclePlan() {
+  const order = ["off", "saver", "balanced", "fast"];
+  setPlan(order[(order.indexOf(livePlanKey) + 1) % order.length]);
   toast(
-    livePlanKey === "saver"
-      ? "Saver: at most 6 Gemini requests a minute"
-      : livePlanKey === "balanced"
-        ? "Balanced: at most 12 Gemini requests a minute"
-        : "Fast: up to 60 a minute, for a key with billing on"
+    livePlanKey === "off"
+      ? "Gemini off: translation runs on this device only, with no limit"
+      : livePlanKey === "saver"
+        ? "Saver: at most 6 Gemini requests a minute"
+        : livePlanKey === "balanced"
+          ? "Balanced: at most 12 Gemini requests a minute"
+          : "Fast: up to 60 a minute, for a key with billing on"
   );
-  pumpLive();
+}
+
+function finishWithoutGemini(seg) {
+  if (seg.dst) return;
+  seg.dstEl.classList.remove("pending", "draft");
+  if (seg.draft) {
+    seg.dst = seg.draft;
+    seg.dstEl.textContent = seg.draft;
+  } else if (!liveLocal) {
+    seg.dstEl.textContent = "(no on-device translator here)";
+    seg.dstEl.classList.add("failed");
+  }
 }
 
 // While the browser is still asking for microphone permission nothing can be
@@ -1013,11 +1098,13 @@ function listeningText() {
     : `Listening for ${src.name}`;
 }
 
-function setLiveHint(text, clickable) {
+let liveHintAction = "";
+function setLiveHint(text, clickable, action) {
   const hint = $("liveHint");
   hint.textContent = text || "";
   hint.classList.toggle("hidden", !text);
   hint.disabled = !clickable;
+  liveHintAction = text ? action || "ai-audio" : "";
 }
 
 function liveWatchdog() {
@@ -1027,13 +1114,17 @@ function liveWatchdog() {
   if (liveEngine === "speech") {
     const deadAfter = liveMicPermission === "granted" ? LIVE_DEAD_AFTER : LIVE_DEAD_AFTER * 3;
     if (liveMicPermission === "prompt" || liveMicPermission === "denied") return; // waiting on the permission prompt
-    if (!liveAudioStarted && liveResultCount === 0 && waited > deadAfter) {
+    if (!liveAudioStarted && liveResultCount === 0 && waited > deadAfter && livePlanKey !== "off") {
       // The browser has a speech API but it never opened the microphone (common outside Chrome).
       switchLiveToChunks();
       return;
     }
-    if (liveResultCount === 0 && waited > LIVE_HINT_AFTER) {
-      setLiveHint(`Nothing heard yet. Make sure ${src.name} is the language being spoken (Swap languages changes it). Still nothing? Tap here to listen with AI Audio instead.`, true);
+    if (liveResultCount === 0 && waited > LIVE_HINT_AFTER && liveHintAction !== "gemini-on") {
+      if (livePlanKey === "off") {
+        setLiveHint(`Nothing heard yet. Make sure ${src.name} is the language being spoken (Swap languages changes it) and the microphone is allowed.`, false);
+      } else {
+        setLiveHint(`Nothing heard yet. Make sure ${src.name} is the language being spoken (Swap languages changes it). Still nothing? Tap here to listen with AI Audio instead.`, true);
+      }
     }
   } else if (liveEngine === "chunks" && liveAudioCtx && waited > LIVE_HINT_AFTER && liveLoudest < LIVE_SILENCE_LEVEL) {
     setLiveHint("The microphone is silent. Check that the right microphone is selected and not muted (the icon in the address bar), then Pause and Resume.", false);
@@ -1066,7 +1157,10 @@ async function setupLiveLocal() {
     livePlanKey = "balanced"; // without instant drafts, Gemini is the only translation: go a bit faster
     updatePlanButton();
   }
-  if (!("Translator" in self)) return;
+  if (!("Translator" in self)) {
+    checkGeminiOff();
+    return;
+  }
 
   const options = {
     sourceLanguage: LIVE_LOCAL_CODES[src.code],
@@ -1074,7 +1168,11 @@ async function setupLiveLocal() {
   };
   try {
     const availability = await self.Translator.availability(options);
-    if (gen !== liveLocalGen || availability === "unavailable") return;
+    if (gen !== liveLocalGen) return;
+    if (availability === "unavailable") {
+      checkGeminiOff();
+      return;
+    }
     if (availability !== "available") setLiveBadge("Getting instant translation…");
     const translator = await self.Translator.create({
       ...options,
@@ -1097,9 +1195,11 @@ async function setupLiveLocal() {
       livePlanKey = "saver"; // drafts are instant and free, so Gemini can go slowly
       updatePlanButton();
     }
+    checkGeminiOff();
   } catch {
     if (gen === liveLocalGen) setLiveBadge("");
   }
+  if (gen === liveLocalGen) checkGeminiOff();
 }
 
 // Translate the words heard so far, again and again as the sentence grows.
@@ -1193,6 +1293,10 @@ function scheduleReplies() {
 
 function requestReplies(manual) {
   if (!liveOn || liveReplyBusy || liveSpeakingReply) return;
+  if (livePlanKey === "off") {
+    if (manual) toast("Suggest reply needs Gemini. Tap the Gemini button to switch it on.");
+    return;
+  }
   if (!manual && (livePaused || liveInterim.trim())) return; // they are still talking: wait for the next pause
   const now = Date.now();
   if (now < liveReplyBackoffUntil || now < liveBackoffUntil) {
@@ -1313,6 +1417,10 @@ function updatePredictButton() {
 }
 
 function togglePredict() {
+  if (!livePredictOn && livePlanKey === "off") {
+    toast("Predict needs Gemini. Tap the Gemini button to switch it on.");
+    return;
+  }
   livePredictOn = !livePredictOn;
   try { localStorage.setItem("tr_live_predict", String(livePredictOn)); } catch {}
   if (!livePredictOn) setLiveGuess("");
@@ -1352,12 +1460,19 @@ function addLiveSegment(text, knownTranslation, mine) {
           dstEl.textContent = out;
           dstEl.classList.remove("pending", "failed");
           dstEl.classList.add("draft");
+          if (livePlanKey === "off") finishWithoutGemini(seg);
           scrollLiveFeed();
         }
-      }).catch(() => {});
+      }).catch(() => {
+        if (livePlanKey === "off") finishWithoutGemini(seg);
+      });
+    } else if (livePlanKey === "off") {
+      finishWithoutGemini(seg);
     }
-    livePending.push(seg);
-    pumpLive();
+    if (livePlanKey !== "off") {
+      livePending.push(seg);
+      pumpLive();
+    }
   }
   scrollLiveFeed();
 }
@@ -1489,7 +1604,7 @@ function startLiveSpeech() {
   liveEngineStartedAt = Date.now();
   liveAudioStarted = false;
   liveResultCount = 0;
-  setLiveHint("");
+  if (liveHintAction !== "gemini-on") setLiveHint("");
   const rec = new SpeechRecognition();
   liveRec = rec;
   rec.lang = src.speech;
@@ -1597,7 +1712,7 @@ function startLiveSpeech() {
 function switchLiveToChunks() {
   liveSpeechBroken = true;
   stopLiveEngines();
-  if (liveOn && !livePaused) startLiveChunks();
+  if (liveOn && !livePaused) startLiveEngine();
 }
 
 // ---- Engine 2: short clips sent to Gemini (any browser) -------------------
@@ -1605,7 +1720,7 @@ async function startLiveChunks() {
   liveEngine = "chunks";
   liveEngineStartedAt = 0;
   liveLoudest = 0;
-  setLiveHint("");
+  if (liveHintAction !== "gemini-on") setLiveHint("");
   setLiveStatus("Starting microphone…", "on");
   try {
     liveStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -1730,6 +1845,11 @@ function stopLiveEngines() {
 }
 
 function startLiveEngine() {
+  if (livePlanKey === "off" && !(SpeechRecognition && !liveSpeechBroken)) {
+    setLiveStatus("This browser needs Gemini to listen. Use Chrome, or switch Gemini on.", "warn");
+    checkGeminiOff();
+    return;
+  }
   if (SpeechRecognition && !liveSpeechBroken) {
     startLiveSpeech();
   } else {
@@ -1760,6 +1880,7 @@ function openLive() {
   updatePredictButton();
   updatePlanButton();
   $("liveTopic").value = liveTopic;
+  setLiveHint("");
   setLiveNow("Waiting for speech…", "");
   setLiveStatus("Starting…", "on");
   $("liveScreen").classList.remove("hidden");
@@ -1869,7 +1990,13 @@ $("liveTopic").addEventListener("input", () => {
   try { localStorage.setItem("tr_live_topic", liveTopic); } catch {}
 });
 $("liveHint").onclick = () => {
+  const action = liveHintAction;
   setLiveHint("");
+  if (action === "gemini-on") {
+    setPlan("saver");
+    toast("Gemini is on again (Saver)");
+    return;
+  }
   if (liveOn && !livePaused && liveEngine === "speech") switchLiveToChunks();
 };
 

@@ -68,6 +68,13 @@ sentences.
   the plan on the "Gemini:" button allows: Saver 6, Balanced 12, Fast 60. Finished
   phrases are sent together, several per request. The counter next to the status
   shows what has been used in the last minute. Use Fast only with billing on.
+- **No Gemini at all.** Tap the "Gemini:" button until it says Off. Speech is
+  recognised by the browser and translated by Chrome's built-in translator on the
+  device, so nothing is sent to Gemini and there is no limit. It needs Chrome on
+  a computer, and it gives up the corrections, Predict and Suggest reply. The
+  Translate button has the same choice under Settings > Translation engine, and
+  it also switches to the on-device translator by itself when Gemini's limit is
+  reached.
 - **Misheard words.** Gemini corrects what the browser misheard before it
   translates; corrected lines get a dotted underline. Typing the meeting topic,
   names and special terms into the box at the top helps it guess right.
