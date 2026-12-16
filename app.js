@@ -537,10 +537,48 @@ function startContinuousSpeechRecognition() {
 }
 
 // Mode 2: Full MediaRecorder -> Gemini Audio Transcription & Translation
+// Measures whether a voice was actually heard during an AI Audio recording.
+// Given silence, the model can invent words, so silent recordings are not sent.
+let micMeterCtx = null;
+let micMeterTimer = null;
+let micVoiceTicks = -1; // tenths of a second with voice; -1 when it cannot be measured
+
+function startVoiceMeter(stream) {
+  stopVoiceMeter();
+  micVoiceTicks = -1;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    micMeterCtx = new AudioCtx();
+    const analyser = micMeterCtx.createAnalyser();
+    analyser.fftSize = 1024;
+    micMeterCtx.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
+    micVoiceTicks = 0;
+    micMeterTimer = setInterval(() => {
+      if (isPaused) return;
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+      if (Math.sqrt(sum / samples.length) >= 0.012) micVoiceTicks += 1;
+    }, 100);
+  } catch {
+    micVoiceTicks = -1;
+  }
+}
+
+function stopVoiceMeter() {
+  clearInterval(micMeterTimer);
+  if (micMeterCtx) {
+    try { micMeterCtx.close(); } catch {}
+    micMeterCtx = null;
+  }
+}
+
 async function startGeminiAudioRecorder() {
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     audioChunks = [];
+    startVoiceMeter(mediaStream);
     // Speech does not need music-quality audio: a low bitrate makes the upload
     // several times smaller, so AI Audio answers sooner.
     try {
@@ -599,6 +637,7 @@ function cleanupVoiceResources() {
     mediaStream.getTracks().forEach((t) => t.stop());
     mediaStream = null;
   }
+  stopVoiceMeter();
   showVoiceUI(false);
 }
 
@@ -681,6 +720,10 @@ async function finishVoiceRecording() {
     const audioBlob = await blobPromise;
     if (audioBlob.size < 400) {
       toast("Recording too short");
+      return;
+    }
+    if (micVoiceTicks >= 0 && micVoiceTicks < 3) {
+      toast("No speech detected. Check the microphone and try again.");
       return;
     }
 
