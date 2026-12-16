@@ -10,6 +10,27 @@ environment variable and is used by `api/translate.js`.
 - `vercel.json` - runs the function in Tokyo (`hnd1`) and gives it up to 60 seconds for audio
 - `manifest.webmanifest`, `sw.js`, `icons/` - make the site installable as an app and let it open offline
 
+## Protecting your Gemini quota
+
+The site is public, so anyone with the link uses your key. Two brakes are built in:
+
+- **Passcode (optional).** In Vercel > Project > Settings > Environment Variables add
+  `APP_PASSCODE` with a passcode of your choice, then redeploy. Visitors are asked
+  for it once per device; without it nothing is translated. Remove the variable to
+  open the site again.
+- **Per-visitor limits.** Each visitor (by IP address) gets at most 90 requests a
+  minute and 3,000 a day. Change them with `LIMIT_PER_MINUTE` and `LIMIT_PER_DAY`.
+  The counters live in the server's memory, so they slow abuse down rather than
+  guarantee a cap.
+
+## Photos and files
+
+- **Camera button:** photograph or pick an image (or paste a screenshot into the
+  text box). Gemini reads the text in it and translates it.
+- **File button:** PDF (up to 3 MB), Word (.docx) and text files. Text and Word
+  files are translated in pieces of about 6,000 characters, up to 120,000 in all.
+  The result can be copied, downloaded as Markdown or saved as a PDF.
+
 ## Languages
 
 20 languages: English, Chinese (Traditional and Simplified), Japanese, Korean,
@@ -116,6 +137,21 @@ sentences.
   the sentence will continue and shows it on a yellow "Guess" line. It is a guess,
   not what was said. At most one request every 3 seconds, and never more than half
   of the plan's allowance.
+- **Stream** (the last choice on the "Gemini:" button): one open connection to
+  Gemini's live translation model (`gemini-3.5-live-translate-preview`, changeable
+  with `GEMINI_STREAM_MODEL`). The translation appears phrase by phrase while the
+  person is still talking, about half a second behind. The browser connects to
+  Gemini directly with a short-lived token made by the server, so the key stays
+  hidden. With two-way on, a second connection translates the other direction.
+  It does not use the glossary or topic, and if it cannot connect the app goes
+  back to clips by itself.
+- **Speak:** reads each translated line aloud (in Stream, with Gemini's own voice).
+  Earbuds work best; with a loudspeaker the app ignores its own voice.
+- **Float captions** (desktop Chrome and Edge): a small always-on-top window with
+  the latest lines, to keep over a call or a video.
+- **Saved conversations:** every Live session is saved on the device as it goes
+  (History tab > Live conversations, the newest 15). Open one to read it,
+  summarise it, export it or delete it.
 - **Sound** (desktop Chrome and Edge): Mic, Call audio, or Mic + call. Call audio
   asks you to share a browser tab (tick "Also share tab audio") and translates the
   sound of that tab directly, so headphones are fine. On Windows a whole screen can

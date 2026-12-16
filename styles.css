@@ -1630,3 +1630,125 @@ nav button.on::after {
     color: #444;
   }
 }
+
+/* ---- passcode, files, saved conversations ---- */
+#docModal {
+  z-index: 60;
+}
+
+#codeModal {
+  z-index: 70; /* above everything: nothing works without it */
+}
+
+.code-input {
+  width: 100%;
+  border: 1.5px solid var(--line);
+  border-radius: 14px;
+  padding: 12px 14px;
+  font: inherit;
+  font-size: 16px;
+  color: var(--ink);
+  background: var(--card);
+  outline: none;
+}
+
+.code-input:focus {
+  border-color: var(--blue);
+}
+
+.doc-body h2 { font-size: 19px; margin: 12px 0 6px; }
+.doc-body h3 { font-size: 16px; margin: 12px 0 4px; }
+.doc-body h4 { font-size: 14px; margin: 10px 0 4px; text-transform: none; letter-spacing: 0; color: var(--ink); }
+.doc-body p { margin: 0 0 8px; }
+
+.doc-body table,
+#printArea table {
+  border-collapse: collapse;
+  margin: 6px 0 10px;
+  font-size: 0.92em;
+}
+
+.doc-body th,
+.doc-body td,
+#printArea th,
+#printArea td {
+  border: 1px solid var(--line);
+  padding: 4px 8px;
+  text-align: start;
+  vertical-align: top;
+}
+
+.summary-body .print-line {
+  margin-bottom: 10px;
+}
+
+.summary-body .print-translation {
+  color: var(--muted);
+}
+
+#summaryDelete {
+  margin-top: 12px;
+  align-self: center;
+}
+
+.session-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  text-align: start;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 12px 14px;
+  margin-bottom: 8px;
+  font: inherit;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.session-item strong {
+  font-size: 14px;
+}
+
+.session-item span {
+  font-size: 13px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#sessionBlock {
+  margin-bottom: 18px;
+}
+
+@media print {
+  #printArea th,
+  #printArea td {
+    border-color: #999;
+  }
+}
+
+/* the tools row now holds two more buttons: keep it on one line */
+.tools {
+  gap: 4px;
+}
+
+.tools .icon-btn {
+  width: 32px;
+  height: 32px;
+  flex: none;
+}
+
+.tools .translate-btn {
+  padding: 11px 14px;
+  font-size: 15px;
+}
+
+@media (max-width: 400px) {
+  #focusKeyboard,
+  #focusKeyboard + * + * + .sep {
+    display: none;
+  }
+}

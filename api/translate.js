@@ -74,7 +74,7 @@ function visitorRecord(id) {
 
 function samePasscode(given) {
   const a = crypto.createHash("sha256").update(String(given)).digest();
-  const b = crypto.createHash("sha256").update(PASSCODE).digest();
+  const b = crypto.createHash("sha256").update(encodeURIComponent(PASSCODE)).digest();
   return crypto.timingSafeEqual(a, b);
 }
 
@@ -301,6 +301,17 @@ module.exports = async function handler(req, res) {
     // documented in two places, so both layouts are tried.
     const translationConfig = { targetLanguageCode: target, echoTargetLanguage: false };
     const layouts = [
+      // asked for only by a test of speaker labels in the stream
+      ...(body.diarize === true
+        ? [
+            {
+              model: `models/${STREAM_MODEL}`,
+              generationConfig: { responseModalities: ["AUDIO"], translationConfig },
+              inputAudioTranscription: { diarization: true },
+              outputAudioTranscription: {}
+            }
+          ]
+        : []),
       {
         model: `models/${STREAM_MODEL}`,
         generationConfig: { responseModalities: ["AUDIO"], translationConfig },

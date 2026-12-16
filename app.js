@@ -34,12 +34,20 @@ const byCode = (code) => LANGUAGES.find((l) => l.code === code) || null;
 
 const $ = (id) => document.getElementById(id);
 
-async function callTranslateApi(payload) {
+// Only used when the site owner has set a passcode on the server.
+let passcode = "";
+try {
+  passcode = localStorage.getItem("tr_code") || "";
+} catch {}
+
+async function callTranslateApi(payload, retried) {
   let response;
   try {
+    const headers = { "Content-Type": "application/json" };
+    if (passcode) headers["x-app-code"] = encodeURIComponent(passcode);
     response = await fetch("/api/translate", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(glossary ? { ...payload, glossary } : payload)
     });
   } catch {
@@ -51,6 +59,11 @@ async function callTranslateApi(payload) {
     data = await response.json();
   } catch {
     data = null;
+  }
+
+  if (response.status === 401 && data && data.needCode && !retried) {
+    await askPasscode(Boolean(passcode)); // rejects if the user cancels
+    return callTranslateApi(payload, true);
   }
 
   if (!response.ok) {
@@ -1178,7 +1191,9 @@ const LIVE_PLANS = {
   off: { label: "Off", perMinute: 0, batchEvery: Infinity }, // on-device translation only: no Gemini requests at all
   saver: { label: "Saver", perMinute: 6, batchEvery: 10000 },
   balanced: { label: "Balanced", perMinute: 12, batchEvery: 5000 },
-  fast: { label: "Fast", perMinute: 60, batchEvery: 700 }
+  fast: { label: "Fast", perMinute: 60, batchEvery: 700 },
+  // One open connection: Gemini hears the sound continuously and answers as people speak.
+  stream: { label: "Stream", perMinute: 60, batchEvery: 700 }
 };
 let livePlanKey = "saver";
 let livePlanChosen = false;         // the user picked a plan themselves
@@ -1246,7 +1261,11 @@ function liveCanSpend(share) {
 
 function updateLiveMeter() {
   $("liveMeter").textContent =
-    livePlanKey === "off" ? "Gemini off" : `Gemini ${liveSpentThisMinute()}/${livePlan().perMinute} per min`;
+    livePlanKey === "off"
+      ? "Gemini off"
+      : livePlanKey === "stream"
+        ? "Gemini streaming"
+        : `Gemini ${liveSpentThisMinute()}/${livePlan().perMinute} per min`;
 }
 
 // With Gemini off, everything depends on the browser's own translator.
@@ -1284,6 +1303,12 @@ function liveSpend() {
 function updatePlanButton() {
   $("livePlanBtn").textContent = `Gemini: ${livePlan().label}`;
   updateLiveMeter();
+}
+
+// Which engine the current settings call for.
+function wantedEngine() {
+  if (livePlanKey === "stream") return "stream";
+  return wantsClipEngine() ? "chunks" : "speech";
 }
 
 function wantsClipEngine() {
@@ -1525,7 +1550,7 @@ function setPlan(key) {
     if (liveHintAction === "gemini-on") setLiveHint("");
     pumpLive();
   }
-  if (liveOn && !livePaused && (liveEngine === "chunks") !== wantsClipEngine()) restartLiveEngine();
+  if (liveOn && !livePaused && liveEngine !== wantedEngine()) restartLiveEngine();
 }
 
 function updateTwoWayButton() {
@@ -1549,12 +1574,12 @@ function toggleTwoWay() {
   try { localStorage.setItem("tr_live_twoway", String(liveTwoWay)); } catch {}
   updateTwoWayButton();
   toast(liveTwoWay ? `Two-way: speak ${src.name} or ${dst.name}` : `One-way: listening for ${src.name} only`);
-  if ((liveEngine === "chunks") !== wantsClipEngine()) restartLiveEngine();
+  if (liveEngine !== wantedEngine() || liveEngine === "stream") restartLiveEngine();
   else if (liveOn && !livePaused) setLiveStatus(listeningText(), "on");
 }
 
 function cyclePlan() {
-  const order = ["off", "saver", "balanced", "fast"];
+  const order = ["off", "saver", "balanced", "fast", "stream"];
   setPlan(order[(order.indexOf(livePlanKey) + 1) % order.length]);
   toast(
     livePlanKey === "off"
@@ -1563,8 +1588,17 @@ function cyclePlan() {
         ? "Saver: at most 6 Gemini requests a minute"
         : livePlanKey === "balanced"
           ? "Balanced: at most 12 Gemini requests a minute"
-          : "Fast: up to 60 a minute, for a key with billing on"
+          : livePlanKey === "stream"
+            ? "Stream: Gemini translates continuously, as people speak"
+            : "Fast: up to 60 a minute, for a key with billing on"
   );
+}
+
+// A line has its final translation: save it, show it in the floating window, say it.
+function lineDone(seg) {
+  queueSessionSave();
+  renderFloat();
+  if (liveSpeakOn) speakLine(seg);
 }
 
 function finishWithoutGemini(seg) {
@@ -1573,6 +1607,7 @@ function finishWithoutGemini(seg) {
   if (seg.draft) {
     seg.dst = seg.draft;
     seg.dstEl.textContent = seg.draft;
+    lineDone(seg);
   } else if (!liveLocal && liveLocalState === "loading") {
     seg.dstEl.textContent = "…";
     seg.dstEl.classList.add("pending"); // translated as soon as the on-device translator is ready
@@ -1622,6 +1657,9 @@ function updateLiveLangs() {
 }
 
 function listeningText() {
+  if (liveEngine === "stream") {
+    return twoWayActive() ? `Streaming ${src.name} ⇄ ${dst.name}` : `Streaming into ${dst.name}`;
+  }
   const where = liveSource === "call" && liveCallStream ? " in the shared sound" : liveSource === "both" && liveCallStream ? " (mic + shared sound)" : "";
   if (liveEngine === "chunks" && twoWayActive()) return `Listening for ${src.name} or ${dst.name}${where}`;
   return liveEngine === "chunks" ? `Listening for ${src.name}${where || " (AI Audio)"}` : `Listening for ${src.name}`;
@@ -1776,6 +1814,7 @@ function setLiveNow(srcText, dstText) {
   $("liveNowSrc").textContent = srcText;
   $("liveNowDst").textContent = dstText || "";
   setLiveGuess("");
+  renderFloat();
 }
 
 // Ask Gemini where the unfinished sentence is probably heading. The answer is
@@ -2020,6 +2059,8 @@ function addLiveSegment(text, knownTranslation, mine, waitingClip) {
     seg.dst = knownTranslation;
     dstEl.textContent = knownTranslation;
     dstEl.classList.remove("pending");
+    seg.spoken = true; // a reply the user tapped, or a streamed line: already said aloud
+    lineDone(seg);
   } else {
     if (liveLocal) {
       liveLocal.translate(clean).then((out) => {
@@ -2104,6 +2145,7 @@ function translateLiveBatch(batch) {
         seg.dstEl.textContent = translation || seg.draft || "(no translation)";
         seg.dstEl.classList.remove("pending", "failed");
         if (translation) seg.dstEl.classList.remove("draft");
+        if (seg.dst || seg.draft) lineDone(seg);
       });
       if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
         setLiveStatus(listeningText(), "on");
@@ -2292,11 +2334,13 @@ function switchLiveToChunks() {
 }
 
 // ---- Engine 2: short clips sent to Gemini (any browser) -------------------
-async function startLiveChunks() {
-  liveEngine = "chunks";
-  liveEngineStartedAt = 0;
-  liveLoudest = 0;
-  if (liveHintAction !== "gemini-on" && liveHintAction !== "share-help") setLiveHint("");
+let liveMixNode = null;            // every sound source, joined (what the stream engine listens to)
+let liveLinePitches = [];          // voice pitch readings for the line being streamed
+
+// Opens the chosen sound sources and starts measuring loudness. Returns false if
+// it could not (or if Live was stopped meanwhile).
+async function openLiveInputs(engine) {
+  if (liveHintAction !== "gemini-on" && liveHintAction !== "share-help" && liveHintAction !== "stream-off") setLiveHint("");
   const useCall = liveSource !== "mic" && Boolean(liveCallStream);
   const useMic = liveSource !== "call" || !useCall;
   setLiveStatus(useMic ? "Starting microphone…" : "Starting…", "on");
@@ -2307,13 +2351,13 @@ async function startLiveChunks() {
       livePaused = true;
       $("livePause").textContent = "Resume";
       setLiveStatus("Microphone is blocked or unavailable. Allow the mic, then tap Resume.", "warn");
-      return;
+      return false;
     }
   }
-  if (!liveOn || livePaused || liveEngine !== "chunks") {
+  if (!liveOn || livePaused || liveEngine !== engine) {
     if (liveMicStream) liveMicStream.getTracks().forEach((t) => t.stop());
     liveMicStream = null;
-    return;
+    return false;
   }
   const callAudio = useCall ? new MediaStream(liveCallStream.getAudioTracks()) : null;
   liveStream = useMic ? liveMicStream : callAudio;
@@ -2321,15 +2365,18 @@ async function startLiveChunks() {
   // Measure loudness (so silent clips are not sent) and, with two sources, mix them.
   liveTaps = [];
   liveLoudTap = null;
+  liveMixNode = null;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     liveAudioCtx = new AudioCtx();
     const ctx = liveAudioCtx;
+    const joined = ctx.createGain();
     const tap = (stream, kind) => {
       const node = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 2048;
       node.connect(analyser);
+      node.connect(joined);
       liveTaps.push({ kind, analyser, samples: new Float32Array(analyser.fftSize), level: 0 });
       return node;
     };
@@ -2338,11 +2385,11 @@ async function startLiveChunks() {
     try {
       await Promise.race([ctx.resume(), new Promise((done) => setTimeout(done, 600))]);
     } catch {}
-    if (ctx !== liveAudioCtx || !liveOn || livePaused || liveEngine !== "chunks") return; // stopped meanwhile
+    if (ctx !== liveAudioCtx || !liveOn || livePaused || liveEngine !== engine) return false; // stopped meanwhile
+    liveMixNode = joined;
     if (micNode && callNode && ctx.state === "running") {
       const mix = ctx.createMediaStreamDestination();
-      micNode.connect(mix);
-      callNode.connect(mix);
+      joined.connect(mix);
       liveStream = mix.stream;
     } else if (micNode && callNode) {
       liveStream = callAudio; // cannot mix right now: the call matters most
@@ -2367,16 +2414,338 @@ async function startLiveChunks() {
       if (level < liveVoiceLevel()) liveNoise = liveNoise ? liveNoise * 0.95 + level * 0.05 : level;
       liveChunkPeak = Math.max(liveChunkPeak, level);
       liveLoudest = Math.max(liveLoudest, level);
+      if (liveEngine === "stream" && level >= liveVoiceLevel() && liveLoudTap && liveLinePitches.length < 80) {
+        const hz = estimatePitch(liveLoudTap.samples, liveAudioCtx.sampleRate);
+        if (hz) liveLinePitches.push(hz);
+      }
       if (level >= LIVE_SILENCE_LEVEL && !$("liveHint").classList.contains("hidden") && $("liveHint").disabled && liveHintAction !== "share-help") setLiveHint("");
     }, 100);
   } catch {
     liveAudioCtx = null; // no loudness check: every clip is sent
   }
+  return true;
+}
 
+async function startLiveChunks() {
+  liveEngine = "chunks";
+  liveEngineStartedAt = 0;
+  liveLoudest = 0;
+  if (!(await openLiveInputs("chunks"))) return;
   liveEngineStartedAt = Date.now();
   setLiveStatus(listeningText(), "on");
   setLiveNow("Listening… translations arrive every few seconds.", "");
   recordLiveChunk();
+}
+
+// ---- Streaming engine ---------------------------------------------------------
+// The sound goes to Gemini's live translation model over one open connection and
+// the translation comes back phrase by phrase while the person is still talking.
+
+const STREAM_URL =
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained";
+const STREAM_CHUNK = 1600;          // samples per message: 100 ms at 16 kHz
+const STREAM_ROTATE_MS = 9 * 60 * 1000; // a fresh connection before the session's time limit
+let liveStreams = [];               // open sessions, one per language translated into
+let liveStreamNode = null;
+let liveStreamBuf = new Int16Array(STREAM_CHUNK);
+let liveStreamFill = 0;
+let liveStreamFails = 0;
+let liveStreamSilence = "";
+let livePlayCtx = null;
+let livePlayAt = 0;
+let livePlayUntil = 0;
+let livePlayFrom = null;
+
+function bytesToBase64(bytes) {
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
+async function startLiveStream() {
+  liveEngine = "stream";
+  liveEngineStartedAt = 0;
+  liveLoudest = 0;
+  if (!(await openLiveInputs("stream"))) return;
+  if (!liveAudioCtx || liveAudioCtx.state !== "running" || !liveMixNode || typeof WebSocket !== "function") {
+    streamFallback("this browser cannot stream sound");
+    return;
+  }
+  const ctx = liveAudioCtx;
+  liveStreamFill = 0;
+  liveLinePitches = [];
+  liveStreamNode = ctx.createScriptProcessor(4096, 1, 1);
+  liveStreamNode.onaudioprocess = (e) => pushStreamAudio(e.inputBuffer.getChannelData(0), ctx.sampleRate);
+  liveMixNode.connect(liveStreamNode);
+  liveStreamNode.connect(ctx.destination); // it plays silence; some browsers only run a connected node
+  liveEngineStartedAt = Date.now();
+  setLiveStatus("Connecting to Gemini…", "on");
+  setLiveNow("Waiting for speech…", "");
+  openStreamSession(dst, false);
+  if (twoWayActive()) openStreamSession(src, true); // the other direction: what is said in the right-hand language
+}
+
+// Sound arrives at the device's own rate; Gemini wants 16 kHz, 16-bit.
+function pushStreamAudio(input, rate) {
+  const ratio = rate / 16000;
+  for (let pos = 0; pos + ratio <= input.length + 0.001; pos += ratio) {
+    const from = Math.floor(pos);
+    const to = Math.min(input.length, Math.max(from + 1, Math.floor(pos + ratio)));
+    let sum = 0;
+    for (let i = from; i < to; i++) sum += input[i];
+    const value = Math.max(-1, Math.min(1, sum / (to - from)));
+    liveStreamBuf[liveStreamFill++] = value < 0 ? value * 32768 : value * 32767;
+    if (liveStreamFill === STREAM_CHUNK) {
+      liveStreamFill = 0;
+      sendStreamChunk(bytesToBase64(new Uint8Array(liveStreamBuf.buffer)));
+    }
+  }
+}
+
+function sendStreamChunk(data) {
+  if (!liveStreamSilence) liveStreamSilence = bytesToBase64(new Uint8Array(STREAM_CHUNK * 2));
+  // While a translation is being played aloud, the session for the other direction
+  // must not hear it through the microphone, or it would translate it straight back.
+  const playing = liveSpeakOn && Date.now() < livePlayUntil && liveSource !== "call";
+  liveStreams.forEach((sess) => {
+    if (!sess.ready || sess.replaced || !sess.ws || sess.ws.readyState !== 1) return;
+    const chunk = playing && sess !== livePlayFrom ? liveStreamSilence : data;
+    try {
+      sess.ws.send(JSON.stringify({ realtimeInput: { audio: { data: chunk, mimeType: "audio/pcm;rate=16000" } } }));
+    } catch {}
+  });
+}
+
+// "zh-Hant", "cmn-Hant-TW" and "zh-TW" are all Chinese; "en-US" is English.
+function baseLanguage(code) {
+  const base = String(code || "").toLowerCase().split("-")[0];
+  return base === "cmn" || base === "yue" ? "zh" : base === "tl" ? "fil" : base === "in" ? "id" : base;
+}
+
+function dropStream(sess) {
+  liveStreams = liveStreams.filter((other) => other !== sess);
+}
+
+function openStreamSession(target, mine, replacing) {
+  const sess = {
+    target, mine, ws: null, ready: false, closed: false, replaced: false, rotating: false,
+    inBuf: "", outBuf: "", lastAt: 0, heardAt: 0, openedAt: Date.now(), chain: Promise.resolve()
+  };
+  liveStreams.push(sess);
+  callTranslateApi({ mode: "token", to: target.code })
+    .then((grant) => {
+      if (sess.closed || !liveOn || liveEngine !== "stream") {
+        sess.closed = true;
+        dropStream(sess);
+        return;
+      }
+      const ws = new WebSocket(`${STREAM_URL}?access_token=${encodeURIComponent(grant.token)}`);
+      sess.ws = ws;
+      ws.onopen = () => ws.send(JSON.stringify({ setup: grant.setup }));
+      ws.onmessage = (ev) => {
+        // messages arrive as binary JSON; read them strictly in order
+        sess.chain = sess.chain
+          .then(() => (typeof ev.data === "string" ? ev.data : ev.data.text()))
+          .then((raw) => streamMessage(sess, JSON.parse(raw), replacing))
+          .catch(() => {});
+      };
+      ws.onclose = (ev) => streamClosed(sess, ev);
+    })
+    .catch((err) => {
+      sess.closed = true;
+      dropStream(sess);
+      if (replacing) {
+        replacing.rotating = false;
+        return;
+      }
+      if (!liveOn || liveEngine !== "stream") return;
+      if (mine) {
+        setLiveHint(`Two-way streaming is not available right now, so only ${dst.name} translations are shown. Tap to hide.`, true, "stream-off");
+        return;
+      }
+      streamFallback((err && err.message) || "Gemini could not start a streaming session");
+    });
+  return sess;
+}
+
+function streamMessage(sess, msg, replacing) {
+  if (sess.closed) return;
+  if (msg.setupComplete) {
+    sess.ready = true;
+    if (replacing && !replacing.closed) {
+      replacing.replaced = true;
+      flushStream(replacing, true);
+      try { replacing.ws.close(); } catch {}
+    }
+    if (liveOn && !livePaused && liveEngine === "stream") setLiveStatus(listeningText(), "on");
+    return;
+  }
+  if (msg.goAway && !sess.rotating && !sess.replaced) {
+    sess.rotating = true; // Gemini is about to end this session: open the next one first
+    openStreamSession(sess.target, sess.mine, sess);
+    return;
+  }
+  const content = msg.serverContent;
+  if (!content) return;
+  let heard = (content.inputTranscription && content.inputTranscription.text) || "";
+  const said = (content.outputTranscription && content.outputTranscription.text) || "";
+  if (heard) liveResultCount += 1;
+  // Speech that is already in this session's target language is not translated by
+  // it (the other direction's session handles it): do not keep its words here.
+  const heardIn = baseLanguage(content.inputTranscription && content.inputTranscription.languageCode);
+  if (heard && heardIn && heardIn === baseLanguage(sess.target.code) && baseLanguage(src.code) !== baseLanguage(dst.code)) heard = "";
+  // Words left over from long ago do not belong to the line that is starting now.
+  if (said && !sess.outBuf && sess.inBuf && Date.now() - sess.heardAt > 5000) sess.inBuf = "";
+  if (heard) {
+    sess.inBuf += heard;
+    sess.heardAt = Date.now();
+  }
+  if (said) sess.outBuf += said;
+  if (liveSpeakOn && content.modelTurn && Array.isArray(content.modelTurn.parts)) {
+    content.modelTurn.parts.forEach((part) => {
+      if (part.inlineData && part.inlineData.data) playStreamAudio(sess, part.inlineData.data);
+    });
+  }
+  if (heard || said) {
+    sess.lastAt = Date.now();
+    flushStream(sess, false);
+    showStreamNow();
+  }
+}
+
+// The line being spoken right now: the session that is translating wins.
+function showStreamNow() {
+  if (liveEngine !== "stream") return;
+  const busy = liveStreams.filter((sess) => sess.outBuf.trim());
+  const sess = busy[busy.length - 1] || liveStreams.find((other) => other.inBuf.trim());
+  if (sess) setLiveNow(sess.inBuf.trim() || "…", sess.outBuf.trim());
+  else if ($("liveNowDst").textContent || !/^(Listening|Waiting)/.test($("liveNowSrc").textContent)) setLiveNow("Listening…", "");
+}
+
+const SENTENCE_END = /[.!?。！？…]["'”’）)]*\s*/g;
+
+// Turn what has streamed in so far into a finished line when a sentence has ended,
+// when it has grown long, or (force) when the speaker has gone quiet.
+function flushStream(sess, force) {
+  const out = sess.outBuf.trim();
+  if (!out) return;
+  const ends = out.match(SENTENCE_END) || [];
+  const closed = ends.length > 0 && /[.!?。！？…]["'”’）)]*$/.test(out);
+  const long = out.length >= (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(out) ? 70 : 150);
+  if (!force && !closed && !long) return;
+  // The original words run slightly ahead of the translation: keep back whatever
+  // belongs to the next sentence.
+  let original = sess.inBuf;
+  let rest = "";
+  if (closed && !force) {
+    let cut = 0;
+    let seen = 0;
+    SENTENCE_END.lastIndex = 0;
+    let hit;
+    while (seen < ends.length && (hit = SENTENCE_END.exec(original))) {
+      cut = hit.index + hit[0].length;
+      seen += 1;
+    }
+    if (cut > 0 && original.slice(cut).trim()) {
+      rest = original.slice(cut);
+      original = original.slice(0, cut);
+    }
+  }
+  sess.inBuf = rest.replace(/^\s+/, "");
+  sess.outBuf = "";
+  const seg = addLiveSegment(original.trim() || "…", out, sess.mine);
+  if (!seg) return;
+  if (sess.mine) {
+    seg.from = dst.code;
+    seg.to = src.code;
+  }
+  if (liveLinePitches.length >= 3) {
+    seg.speaker = speakerForPitch(median(liveLinePitches));
+    refreshSpeakerChips();
+  }
+  liveLinePitches = [];
+}
+
+function streamTick() {
+  if (liveEngine !== "stream" || !liveOn || livePaused) return;
+  const now = Date.now();
+  liveStreams.slice().forEach((sess) => {
+    if (sess.outBuf.trim() && now - sess.lastAt > 1800) {
+      flushStream(sess, true); // the speaker paused
+      showStreamNow();
+    } else if (!sess.outBuf.trim() && sess.inBuf && now - sess.lastAt > 3500) {
+      sess.inBuf = ""; // it was in the language being translated into: nothing to show
+      showStreamNow();
+    }
+    if (sess.ready && !sess.rotating && !sess.replaced && !sess.inBuf && !sess.outBuf && now - sess.openedAt > STREAM_ROTATE_MS) {
+      sess.rotating = true;
+      openStreamSession(sess.target, sess.mine, sess);
+    }
+  });
+}
+
+function streamClosed(sess, ev) {
+  if (sess.closed) return;
+  sess.closed = true;
+  dropStream(sess);
+  if (sess.replaced || !liveOn || livePaused || liveEngine !== "stream") return;
+  flushStream(sess, true);
+  const healthy = sess.ready && Date.now() - sess.openedAt > 15000;
+  liveStreamFails = healthy ? 0 : liveStreamFails + 1;
+  if (liveStreamFails >= 2) {
+    streamFallback(String((ev && ev.reason) || "").slice(0, 120) || "the connection kept closing");
+    return;
+  }
+  setLiveStatus("Reconnecting…", "warn");
+  setTimeout(() => {
+    if (liveOn && !livePaused && liveEngine === "stream") openStreamSession(sess.target, sess.mine);
+  }, 700);
+}
+
+// Streaming is not working: carry on with clips, and say so.
+function streamFallback(reason) {
+  liveStreamFails = 0;
+  livePlanKey = "balanced"; // not saved: the next Live session tries streaming again
+  updatePlanButton();
+  updateTwoWayButton();
+  setLiveHint(`Streaming stopped (${reason}). Translating in short clips instead. Tap to hide.`, true, "stream-off");
+  restartLiveEngine();
+}
+
+// The translated speech Gemini sends back (24 kHz), played when Speak is on.
+function playStreamAudio(sess, data) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!livePlayCtx) livePlayCtx = new AudioCtx();
+    const raw = atob(data);
+    const count = raw.length >> 1;
+    if (!count) return;
+    const buffer = livePlayCtx.createBuffer(1, count, 24000);
+    const samples = buffer.getChannelData(0);
+    for (let i = 0; i < count; i++) {
+      let value = raw.charCodeAt(2 * i) | (raw.charCodeAt(2 * i + 1) << 8);
+      if (value >= 32768) value -= 65536;
+      samples[i] = value / 32768;
+    }
+    const node = livePlayCtx.createBufferSource();
+    node.buffer = buffer;
+    node.connect(livePlayCtx.destination);
+    const start = Math.max(livePlayCtx.currentTime + 0.03, livePlayAt);
+    node.start(start);
+    livePlayAt = start + buffer.duration;
+    livePlayUntil = Date.now() + (livePlayAt - livePlayCtx.currentTime) * 1000 + 300;
+    livePlayFrom = sess;
+  } catch {}
+}
+
+function stopStreamPlayback() {
+  if (livePlayCtx) {
+    try { livePlayCtx.close(); } catch {}
+    livePlayCtx = null;
+  }
+  livePlayAt = 0;
+  livePlayUntil = 0;
+  livePlayFrom = null;
 }
 
 // How long one clip should be. Each clip is one Gemini request, so on average a
@@ -2531,6 +2900,10 @@ function sendLiveClip(item) {
       }
       // In two-way mode Gemini says which language it heard; the translation is in the other one.
       const spokeRight = item.twoWay && res.language === item.to.code;
+      if (liveSpeakOn && (looksLikeEcho(transcript) || looksLikeEcho(translation))) {
+        removeLiveSegment(seg); // the microphone heard this device reading a translation aloud
+        return;
+      }
       seg.waiting = false;
       seg.src = transcript;
       seg.srcEl.textContent = transcript;
@@ -2548,6 +2921,7 @@ function sendLiveClip(item) {
         refreshSpeakerChips();
       }
       $("liveEmpty").classList.add("hidden");
+      lineDone(seg);
       if (!spokeRight) scheduleReplies();
     })
     .catch((err) => {
@@ -2587,6 +2961,19 @@ function stopLiveEngines() {
     recorder.onstop = null;
     try { recorder.stop(); } catch {}
   }
+  liveStreams.forEach((sess) => {
+    if (liveOn) flushStream(sess, true); // keep what was said so far
+    sess.closed = true;
+    try { if (sess.ws) sess.ws.close(); } catch {}
+  });
+  liveStreams = [];
+  if (liveStreamNode) {
+    liveStreamNode.onaudioprocess = null;
+    try { liveStreamNode.disconnect(); } catch {}
+    liveStreamNode = null;
+  }
+  liveMixNode = null;
+  stopStreamPlayback();
   // The microphone is released; a shared call stays shared until the user ends it.
   if (liveMicStream) {
     liveMicStream.getTracks().forEach((t) => t.stop());
@@ -2609,7 +2996,9 @@ function startLiveEngine() {
     checkGeminiOff();
     return;
   }
-  if (wantsClipEngine()) {
+  if (livePlanKey === "stream") {
+    startLiveStream();
+  } else if (wantsClipEngine()) {
     startLiveChunks();
   } else {
     startLiveSpeech();
@@ -2648,6 +3037,8 @@ function openLive() {
   updatePlanButton();
   updateTwoWayButton();
   updateSourceButton();
+  updateSpeakButton();
+  updateFloatButton();
   $("liveTopic").value = liveTopic;
   setLiveHint("");
   setLiveNow("Waiting for speech…", "");
@@ -2663,6 +3054,7 @@ function openLive() {
     }
     maybeTranslateInterim();
     maybePredict();
+    streamTick();
     liveWatchdog();
     if (half % 4 === 0) updateLiveMeter();
   }, 500);
@@ -2687,6 +3079,9 @@ function closeLive() {
   stopLiveEngines();
   endCallShare();
   liveSource = "mic";
+  stopSpeaking();
+  closeFloat();
+  saveLiveSession();
   if (liveWakeLock) {
     try { liveWakeLock.release(); } catch {}
     liveWakeLock = null;
@@ -2742,6 +3137,7 @@ function copyLiveTranscript() {
 }
 
 function clearLiveTranscript() {
+  saveLiveSession(); // what is on screen stays in History
   liveSegments.forEach((s) => s.el.remove());
   liveSegments = [];
   livePending = [];
@@ -2749,6 +3145,9 @@ function clearLiveTranscript() {
   liveSpeakers = [];
   liveSpeakerSeq = 0;
   summaryCache = {};
+  saveLiveSession.cancel();
+  liveSessionId = null; // the next line starts a new saved conversation
+  renderFloat();
   $("liveFeed").classList.remove("show-speakers");
   liveReplySeq += 1;
   $("liveReplyList").textContent = "";
@@ -2757,19 +3156,27 @@ function clearLiveTranscript() {
 }
 
 // ---- Meeting summary --------------------------------------------------------
+// Works on the conversation on screen, or on one saved in History.
 
 const SUMMARY_MAX_CHARS = 38000;
 let summaryCache = {};
-let summaryLang = "";
+let summaryView = "";        // a language code, or "transcript"
 let summarySeq = 0;
 let summaryData = null;
+let summarySource = null;    // { key, lines: [{who, src, dst}], a, b, seconds, at, stored }
 
-function summaryLines() {
-  return liveSegments.filter((seg) => !seg.waiting && seg.src);
+function currentLiveLines() {
+  return liveSegments
+    .filter((seg) => !seg.waiting && seg.src)
+    .map((seg) => ({ who: segWho(seg), src: seg.src, dst: seg.dst || seg.draft || "", mine: seg.mine }));
+}
+
+function liveSummarySource() {
+  return { key: "live", lines: currentLiveLines(), a: src, b: dst, seconds: liveSeconds, at: Date.now(), stored: false };
 }
 
 function summaryTranscript() {
-  const lines = summaryLines().map((seg) => `${segWho(seg) ? segWho(seg) + ": " : ""}${seg.src}`);
+  const lines = summarySource.lines.map((line) => `${line.who ? line.who + ": " : ""}${line.src}`);
   let size = 0;
   let from = lines.length;
   while (from > 0 && size + lines[from - 1].length + 1 <= SUMMARY_MAX_CHARS) {
@@ -2779,35 +3186,48 @@ function summaryTranscript() {
   return { text: lines.slice(from).join("\n"), trimmed: from > 0 };
 }
 
-function openSummary() {
-  if (!summaryLines().length) {
+function openSummary(source, view) {
+  const chosen = source || liveSummarySource();
+  if (!chosen.lines.length) {
     toast("Nothing to summarise yet");
     return;
   }
-  if (summaryLang !== src.code && summaryLang !== dst.code) summaryLang = dst.code;
+  summarySource = chosen;
+  const { a, b } = chosen;
+  if (view) summaryView = view;
+  else if (summaryView !== a.code && summaryView !== b.code) summaryView = b.code;
   const holder = $("summaryLangs");
   holder.textContent = "";
-  [dst, src].forEach((lang) => {
+  [
+    [b.code, `${b.flag} ${b.name}`],
+    [a.code, `${a.flag} ${a.name}`],
+    ["transcript", "Transcript"]
+  ].forEach(([code, label]) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "summary-lang" + (lang.code === summaryLang ? " on" : "");
-    btn.textContent = `${lang.flag} ${lang.name}`;
-    btn.onclick = () => {
-      summaryLang = lang.code;
-      openSummary();
-    };
+    btn.className = "summary-lang" + (code === summaryView ? " on" : "");
+    btn.textContent = label;
+    btn.onclick = () => openSummary(summarySource, code);
     holder.append(btn);
   });
+  $("summaryTitle").textContent = chosen.stored ? "Saved conversation" : "Meeting summary";
+  $("summaryDelete").classList.toggle("hidden", !chosen.stored);
   $("summaryModal").classList.remove("hidden");
   loadSummary();
 }
 
 function loadSummary() {
-  const lines = summaryLines();
-  const key = `${summaryLang}:${lines.length}:${lines[lines.length - 1].id}`;
+  const lines = summarySource.lines;
   const body = $("summaryBody");
   summaryData = null;
+  summarySeq += 1;
+  if (summaryView === "transcript") {
+    buildSummaryInto(body, null, true, true);
+    setSummaryActions(true);
+    return;
+  }
   setSummaryActions(false);
+  const key = `${summarySource.key}:${summaryView}:${lines.length}:${lines[lines.length - 1].src.length}`;
   if (summaryCache[key]) {
     showSummary(summaryCache[key]);
     return;
@@ -2817,9 +3237,16 @@ function loadSummary() {
   wait.className = "summary-wait";
   wait.textContent = "Writing the summary…";
   body.append(wait);
-  const seq = ++summarySeq;
+  const seq = summarySeq;
   const sent = summaryTranscript();
-  callTranslateApi({ mode: "summary", from: src.code, to: dst.code, lang: summaryLang, text: sent.text, topic: liveTopic })
+  callTranslateApi({
+    mode: "summary",
+    from: summarySource.a.code,
+    to: summarySource.b.code,
+    lang: summaryView,
+    text: sent.text,
+    topic: summarySource.stored ? "" : liveTopic
+  })
     .then((data) => {
       data.trimmed = sent.trimmed;
       summaryCache[key] = data;
@@ -2863,7 +3290,8 @@ function summarySections(data) {
   ].filter((section) => section[1].length);
 }
 
-function buildSummaryInto(holder, data, withTranscript) {
+// data may be null: then only the transcript is written.
+function buildSummaryInto(holder, data, withTranscript, onScreen) {
   holder.textContent = "";
   const add = (tag, text, cls) => {
     const node = document.createElement(tag);
@@ -2873,47 +3301,50 @@ function buildSummaryInto(holder, data, withTranscript) {
     holder.append(node);
     return node;
   };
-  add(withTranscript ? "h1" : "h3", data.title || "Meeting summary");
-  if (withTranscript) add("p", summaryMeta(), "summary-meta");
-  if (data.overview) add("p", data.overview);
-  summarySections(data).forEach(([heading, lines]) => {
-    add(withTranscript ? "h2" : "h4", heading);
-    const ul = document.createElement("ul");
-    lines.forEach((line) => {
-      const li = document.createElement("li");
-      li.textContent = line;
-      li.dir = "auto";
-      ul.append(li);
+  const big = withTranscript && !onScreen;
+  if (data || big) add(big ? "h1" : "h3", (data && data.title) || "Conversation transcript");
+  if (big || onScreen) add("p", summaryMeta(), "summary-meta");
+  if (data) {
+    if (data.overview) add("p", data.overview);
+    summarySections(data).forEach(([heading, lines]) => {
+      add(big ? "h2" : "h4", heading);
+      const ul = document.createElement("ul");
+      lines.forEach((line) => {
+        const li = document.createElement("li");
+        li.textContent = line;
+        li.dir = "auto";
+        ul.append(li);
+      });
+      holder.append(ul);
     });
-    holder.append(ul);
-  });
-  if (data.trimmed) add("p", "The conversation was long: this summary covers its most recent part.", "summary-meta");
+    if (data.trimmed) add("p", "The conversation was long: this summary covers its most recent part.", "summary-meta");
+  }
   if (!withTranscript) return;
-  add("h2", (data.headings && data.headings.transcript) || "Transcript");
-  summaryLines().forEach((seg) => {
-    const who = segWho(seg);
+  if (data) add("h2", (data.headings && data.headings.transcript) || "Transcript");
+  summarySource.lines.forEach((line) => {
     const row = document.createElement("div");
     row.className = "print-line";
     const original = document.createElement("p");
     original.dir = "auto";
-    if (who) {
+    if (line.who) {
       const strong = document.createElement("strong");
-      strong.textContent = who + ": ";
+      strong.textContent = line.who + ": ";
       original.append(strong);
     }
-    original.append(seg.src);
+    original.append(line.src);
     const translated = document.createElement("p");
     translated.dir = "auto";
     translated.className = "print-translation";
-    translated.textContent = seg.dst || seg.draft || "";
+    translated.textContent = line.dst || "";
     row.append(original, translated);
     holder.append(row);
   });
 }
 
 function summaryMeta() {
-  const day = new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
-  return `${day} · ${src.name} ⇄ ${dst.name} · ${formatTimer(liveSeconds)}`;
+  const when = new Date(summarySource.at);
+  const day = when.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+  return `${day} · ${summarySource.a.name} ⇄ ${summarySource.b.name} · ${formatTimer(summarySource.seconds || 0)}`;
 }
 
 function showSummary(data) {
@@ -2923,55 +3354,65 @@ function showSummary(data) {
 }
 
 function summaryMarkdown(data) {
-  const out = [`# ${data.title || "Meeting summary"}`, "", summaryMeta(), ""];
-  if (data.overview) out.push(data.overview, "");
-  summarySections(data).forEach(([heading, lines]) => {
-    out.push(`## ${heading}`, "", ...lines.map((line) => `- ${line}`), "");
-  });
-  out.push(`## ${(data.headings && data.headings.transcript) || "Transcript"}`, "");
-  summaryLines().forEach((seg) => {
-    const who = segWho(seg);
-    out.push(`${who ? `**${who}:** ` : ""}${seg.src}`, `> ${seg.dst || seg.draft || ""}`, "");
+  const out = [`# ${(data && data.title) || "Conversation transcript"}`, "", summaryMeta(), ""];
+  if (data) {
+    if (data.overview) out.push(data.overview, "");
+    summarySections(data).forEach(([heading, lines]) => {
+      out.push(`## ${heading}`, "", ...lines.map((line) => `- ${line}`), "");
+    });
+    out.push(`## ${(data.headings && data.headings.transcript) || "Transcript"}`, "");
+  }
+  summarySource.lines.forEach((line) => {
+    out.push(`${line.who ? `**${line.who}:** ` : ""}${line.src}`, `> ${line.dst || ""}`, "");
   });
   return out.join("\n");
 }
 
 function summaryFileName(ext) {
-  const d = new Date();
+  const d = new Date((summarySource && summarySource.at) || Date.now());
   const two = (n) => String(n).padStart(2, "0");
   return `meeting-summary-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.${ext}`;
 }
 
-$("liveSummaryBtn").onclick = openSummary;
+function downloadText(text, name) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+}
+
+// The browser's print dialog saves the print area as a PDF.
+function printArea(name) {
+  const before = document.title;
+  document.title = name;
+  window.print();
+  document.title = before;
+}
+
+$("liveSummaryBtn").onclick = () => openSummary();
 $("closeSummary").onclick = () => {
   summarySeq += 1;
   $("summaryModal").classList.add("hidden");
 };
 $("summaryCopy").onclick = () => {
-  if (!summaryData) return;
   navigator.clipboard.writeText(summaryMarkdown(summaryData)).then(
-    () => toast("Summary copied"),
+    () => toast(summaryData ? "Summary copied" : "Transcript copied"),
     () => toast("Copy unavailable")
   );
 };
-$("summaryDownload").onclick = () => {
-  if (!summaryData) return;
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([summaryMarkdown(summaryData)], { type: "text/markdown;charset=utf-8" }));
-  link.download = summaryFileName("md");
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
-};
+$("summaryDownload").onclick = () => downloadText(summaryMarkdown(summaryData), summaryFileName("md"));
 $("summaryPdf").onclick = () => {
-  if (!summaryData) return;
-  // The browser's print dialog saves it as a PDF ("Save as PDF" as the destination).
   buildSummaryInto($("printArea"), summaryData, true);
-  const before = document.title;
-  document.title = summaryFileName("pdf").replace(/\.pdf$/, "");
-  window.print();
-  document.title = before;
+  printArea(summaryFileName("pdf").replace(/\.pdf$/, ""));
+};
+$("summaryDelete").onclick = () => {
+  if (!summarySource || !summarySource.stored) return;
+  deleteSession(summarySource.key);
+  $("summaryModal").classList.add("hidden");
+  toast("Conversation deleted");
 };
 
 // ---- Install as an app ------------------------------------------------------
@@ -3020,6 +3461,8 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
 
 $("openLive").onclick = openLive;
 $("liveSourceBtn").onclick = cycleSource;
+$("liveSpeakBtn").onclick = toggleSpeak;
+$("liveFloatBtn").onclick = toggleFloat;
 $("liveClose").onclick = closeLive;
 $("livePause").onclick = toggleLivePause;
 $("liveSwap").onclick = swapLiveLanguages;
@@ -3048,5 +3491,732 @@ $("liveHint").onclick = () => {
 document.addEventListener("visibilitychange", () => {
   if (liveOn && document.visibilityState === "visible") keepScreenOn();
 });
+
+// =========================================================================
+// PASSCODE (only asked for when the site owner has set one on the server)
+// =========================================================================
+
+let passcodeWaiting = null;
+
+// Shows the passcode sheet and resolves once a code has been entered.
+function askPasscode(wasWrong) {
+  if (passcodeWaiting) return passcodeWaiting.promise;
+  const waiting = {};
+  waiting.promise = new Promise((resolve, reject) => {
+    waiting.resolve = resolve;
+    waiting.reject = reject;
+  });
+  passcodeWaiting = waiting;
+  $("codeDesc").textContent = wasWrong
+    ? "That passcode was not accepted. Try again."
+    : "This translator is private. Enter the passcode to use it.";
+  $("codeInput").value = "";
+  $("codeModal").classList.remove("hidden");
+  setTimeout(() => $("codeInput").focus(), 50);
+  return waiting.promise;
+}
+
+function closePasscode(code) {
+  const waiting = passcodeWaiting;
+  passcodeWaiting = null;
+  $("codeModal").classList.add("hidden");
+  if (!waiting) return;
+  if (code) {
+    passcode = code;
+    try { localStorage.setItem("tr_code", code); } catch {}
+    waiting.resolve();
+  } else {
+    waiting.reject(new Error("A passcode is needed to translate."));
+  }
+}
+
+$("codeSave").onclick = () => {
+  const code = $("codeInput").value.trim();
+  if (code) closePasscode(code);
+};
+$("codeCancel").onclick = () => closePasscode("");
+$("codeInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("codeSave").click();
+});
+
+// =========================================================================
+// SPEAK: read each translated line aloud (interpreter mode)
+// =========================================================================
+
+let liveSpeakOn = false;
+let liveSpeakQueue = [];
+let liveSpeakBusy = false;
+let liveSpeakHeld = false;   // the browser's recogniser is paused while the device talks
+let liveSpokenLog = [];      // what the device said recently, to recognise its own echo
+
+function updateSpeakButton() {
+  $("liveSpeakBtn").textContent = liveSpeakOn ? "Speak: On" : "Speak: Off";
+  $("liveSpeakBtn").classList.toggle("off", !liveSpeakOn);
+}
+
+function toggleSpeak() {
+  liveSpeakOn = !liveSpeakOn;
+  updateSpeakButton();
+  if (!liveSpeakOn) stopSpeaking();
+  toast(liveSpeakOn ? "Translations are read aloud. Earbuds work best." : "Reading aloud is off");
+}
+
+function stopSpeaking() {
+  liveSpeakQueue = [];
+  liveSpeakBusy = false;
+  try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch {}
+  stopStreamPlayback();
+  if (liveSpeakHeld) {
+    liveSpeakHeld = false;
+    if (liveOn && !livePaused && !liveSpeakingReply) {
+      setLiveStatus("Starting…", "on");
+      startLiveEngine();
+    }
+  }
+}
+
+function speakLine(seg) {
+  if (seg.spoken || !seg.dst) return;
+  seg.spoken = true;
+  if (!("speechSynthesis" in window) || typeof window.SpeechSynthesisUtterance !== "function") return;
+  liveSpeakQueue.push({ text: seg.dst.slice(0, 400), lang: byCodeOrNull(seg.to) || dst });
+  if (liveSpeakQueue.length > 3) liveSpeakQueue.splice(0, liveSpeakQueue.length - 3); // never fall far behind
+  speakNext();
+}
+
+function speakNext() {
+  if (liveSpeakBusy || liveSpeakingReply) return;
+  const item = liveSpeakQueue.shift();
+  if (!item) return;
+  liveSpeakBusy = true;
+  if (liveEngine === "speech" && liveOn && !livePaused && !liveSpeakHeld) {
+    // the browser's recogniser would write down the device's own voice
+    stopLiveEngines();
+    liveSpeakHeld = true;
+    setLiveStatus("Speaking the translation…", "paused");
+  }
+  liveSpokenLog.push({ text: item.text, at: Date.now() });
+  if (liveSpokenLog.length > 12) liveSpokenLog.shift();
+  let finished = false;
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    liveSpeakBusy = false;
+    if (liveSpeakQueue.length) {
+      speakNext();
+    } else if (liveSpeakHeld) {
+      liveSpeakHeld = false;
+      if (liveOn && !livePaused) {
+        setLiveNow("Waiting for speech…", "");
+        setLiveStatus("Starting…", "on");
+        startLiveEngine();
+      }
+    }
+  };
+  try {
+    const u = new SpeechSynthesisUtterance(item.text);
+    u.lang = item.lang.speech;
+    u.onend = done;
+    u.onerror = done;
+    window.speechSynthesis.speak(u);
+    setTimeout(done, 20000); // never stay deaf if the voice fails silently
+  } catch {
+    done();
+  }
+}
+
+function plainLetters(text) {
+  return String(text || "").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+// True when a transcript is (nearly) something this device just read aloud.
+function looksLikeEcho(text) {
+  const heard = plainLetters(text);
+  if (heard.length < 2) return false;
+  const now = Date.now();
+  return liveSpokenLog.some((entry) => {
+    if (now - entry.at > 25000) return false;
+    const spoken = plainLetters(entry.text);
+    if (!spoken) return false;
+    if (heard.length >= 4 && (spoken.includes(heard) || heard.includes(spoken))) return true;
+    const pairs = new Map();
+    for (let i = 0; i < spoken.length - 1; i++) {
+      const pair = spoken.slice(i, i + 2);
+      pairs.set(pair, (pairs.get(pair) || 0) + 1);
+    }
+    let shared = 0;
+    for (let i = 0; i < heard.length - 1; i++) {
+      const pair = heard.slice(i, i + 2);
+      const left = pairs.get(pair) || 0;
+      if (left > 0) {
+        shared += 1;
+        pairs.set(pair, left - 1);
+      }
+    }
+    return (2 * shared) / Math.max(1, spoken.length + heard.length - 2) >= 0.6;
+  });
+}
+
+// =========================================================================
+// FLOATING CAPTIONS: a small always-on-top window with the latest lines
+// =========================================================================
+
+const CAN_FLOAT = "documentPictureInPicture" in window;
+let liveFloatWin = null;
+
+function updateFloatButton() {
+  $("liveFloatBtn").classList.toggle("hidden", !CAN_FLOAT);
+  $("liveFloatBtn").textContent = liveFloatWin ? "Captions: Floating" : "Float captions";
+  $("liveFloatBtn").classList.toggle("off", !liveFloatWin);
+}
+
+function closeFloat() {
+  const win = liveFloatWin;
+  liveFloatWin = null;
+  if (win) {
+    try { win.close(); } catch {}
+  }
+  updateFloatButton();
+}
+
+async function toggleFloat() {
+  if (liveFloatWin) {
+    closeFloat();
+    return;
+  }
+  let win;
+  try {
+    win = await window.documentPictureInPicture.requestWindow({ width: 480, height: 200 });
+  } catch {
+    toast("The floating window could not be opened");
+    return;
+  }
+  const doc = win.document;
+  const style = doc.createElement("style");
+  style.textContent = `
+    html, body { margin: 0; height: 100%; background: #0d1530; color: #fff; overflow: hidden;
+      font-family: -apple-system, "Segoe UI", Roboto, "Noto Sans TC", sans-serif; }
+    body { display: flex; flex-direction: column; justify-content: flex-end; padding: 10px 14px; box-sizing: border-box; }
+    .prev { color: #9fb0dd; font-size: 15px; line-height: 1.35; margin-bottom: 6px; }
+    .now { font-size: 24px; font-weight: 700; line-height: 1.3; }
+    .src { color: #7f8db5; font-size: 13px; line-height: 1.35; margin-top: 6px; }
+    .prev, .now, .src { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; }
+    .prev { -webkit-line-clamp: 2; } .now { -webkit-line-clamp: 3; } .src { -webkit-line-clamp: 2; }`;
+  doc.head.append(style);
+  doc.title = "Live captions";
+  ["prev", "now", "src"].forEach((name) => {
+    const line = doc.createElement("div");
+    line.className = name;
+    line.id = name;
+    line.dir = "auto";
+    doc.body.append(line);
+  });
+  win.addEventListener("pagehide", () => {
+    if (liveFloatWin === win) {
+      liveFloatWin = null;
+      updateFloatButton();
+    }
+  });
+  liveFloatWin = win;
+  updateFloatButton();
+  renderFloat();
+}
+
+function renderFloat() {
+  if (!liveFloatWin) return;
+  const doc = liveFloatWin.document;
+  const lines = liveSegments.filter((seg) => !seg.waiting && (seg.dst || seg.draft));
+  const last = lines[lines.length - 1];
+  const before = lines[lines.length - 2];
+  const nowDst = $("liveNowDst").textContent.trim();
+  const nowSrc = $("liveNowSrc").textContent.trim();
+  const talking = Boolean(nowDst);
+  // While someone is talking: the line before on top, the running translation large.
+  const text = (seg) => (seg ? seg.dst || seg.draft || "" : "");
+  doc.getElementById("prev").textContent = talking ? text(last) : text(before);
+  doc.getElementById("now").textContent = talking ? nowDst : text(last) || "Waiting for speech…";
+  doc.getElementById("src").textContent = talking ? nowSrc : last ? last.src : "";
+}
+
+// =========================================================================
+// SAVED CONVERSATIONS: every Live session is kept in History
+// =========================================================================
+
+const SESSIONS_KEY = "tr_sessions";
+const SESSIONS_MAX = 15;
+let sessions = [];
+try {
+  sessions = JSON.parse(localStorage.getItem(SESSIONS_KEY)) || [];
+} catch {
+  sessions = [];
+}
+let liveSessionId = null;
+let liveSessionAt = 0;
+let sessionSaveTimer = null;
+
+function persistSessions() {
+  for (;;) {
+    try {
+      localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+      return;
+    } catch {
+      if (sessions.length <= 1) return;
+      sessions.pop(); // storage is full: let the oldest conversation go
+    }
+  }
+}
+
+function saveLiveSession() {
+  clearTimeout(sessionSaveTimer);
+  const lines = currentLiveLines();
+  if (!lines.length) return;
+  if (!liveSessionId) {
+    liveSessionId = "s" + Date.now();
+    liveSessionAt = Date.now();
+  }
+  const slim = (lang) => ({ code: lang.code, name: lang.name, flag: lang.flag });
+  const record = {
+    id: liveSessionId,
+    at: liveSessionAt,
+    a: slim(src),
+    b: slim(dst),
+    seconds: liveSeconds,
+    lines: lines.slice(-600).map((line) => ({ who: line.who, src: line.src, dst: line.dst }))
+  };
+  sessions = [record, ...sessions.filter((item) => item.id !== record.id)].slice(0, SESSIONS_MAX);
+  persistSessions();
+  renderSessions();
+}
+saveLiveSession.cancel = () => clearTimeout(sessionSaveTimer);
+
+function queueSessionSave() {
+  clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = setTimeout(saveLiveSession, 1500);
+}
+
+function deleteSession(id) {
+  sessions = sessions.filter((item) => item.id !== id);
+  if (id === liveSessionId) liveSessionId = null;
+  persistSessions();
+  renderSessions();
+}
+
+function renderSessions() {
+  const list = $("sessionList");
+  list.textContent = "";
+  $("sessionBlock").classList.toggle("hidden", !sessions.length);
+  sessions.forEach((record) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "session-item";
+    const when = new Date(record.at);
+    const title = document.createElement("strong");
+    title.textContent =
+      when.toLocaleDateString(undefined, { month: "short", day: "numeric" }) +
+      ", " +
+      when.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) +
+      ` · ${record.a.name} ⇄ ${record.b.name}`;
+    const sub = document.createElement("span");
+    sub.dir = "auto";
+    sub.textContent = `${record.lines.length} ${record.lines.length === 1 ? "line" : "lines"} · ${record.lines[0].src}`;
+    item.append(title, sub);
+    item.onclick = () =>
+      openSummary(
+        {
+          key: record.id,
+          lines: record.lines,
+          a: byCodeOrNull(record.a.code) || record.a,
+          b: byCodeOrNull(record.b.code) || record.b,
+          seconds: record.seconds,
+          at: record.at,
+          stored: true
+        },
+        "transcript"
+      );
+    list.append(item);
+  });
+}
+
+window.addEventListener("pagehide", saveLiveSession);
+renderSessions();
+
+// =========================================================================
+// IMAGE TRANSLATION: a photo, screenshot or pasted image
+// =========================================================================
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
+// Shrinks a photo so it uploads fast: at most 1600 px on its long side, as JPEG.
+async function shrinkImage(file) {
+  let picture;
+  try {
+    picture = await createImageBitmap(file);
+  } catch {
+    picture = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("That image could not be opened."));
+      img.src = URL.createObjectURL(file);
+    });
+  }
+  const scale = Math.min(1, 1600 / Math.max(picture.width, picture.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(picture.width * scale));
+  canvas.height = Math.max(1, Math.round(picture.height * scale));
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("That image could not be read."))), "image/jpeg", 0.85);
+  });
+}
+
+let imageBusy = false;
+
+async function translateImage(file) {
+  if (imageBusy || !file) return;
+  if (isRecording) {
+    toast("Finish the current recording first");
+    return;
+  }
+  imageBusy = true;
+  $("go").disabled = true;
+  $("goLabel").textContent = "Reading image…";
+  $("r1Note").classList.add("hidden");
+  try {
+    const small = await shrinkImage(file);
+    const res = await callTranslateApi({
+      mode: "image",
+      image: await blobToBase64(small),
+      mimeType: "image/jpeg",
+      from: src.code,
+      to: dst.code,
+      alt: src.auto ? concreteSrc().code : undefined,
+      tone
+    });
+    if (!res.text) {
+      toast("No readable text was found in that image");
+      return;
+    }
+    if (src.auto) applyDetected(res);
+    $("input").value = res.text;
+    updateClearButton();
+    $("r1Text").textContent = res.translation;
+    $("r1Text").classList.remove("placeholder");
+    $("r2Text").textContent = res.text;
+    $("r2Text").classList.remove("placeholder");
+    if (res.note) {
+      $("r1Note").textContent = "💡 " + res.note;
+      $("r1Note").classList.remove("hidden");
+    }
+    addHistory(res.text, res.translation);
+  } catch (err) {
+    toast((err && err.message) || "The image could not be translated");
+  } finally {
+    imageBusy = false;
+    $("go").disabled = false;
+    $("goLabel").textContent = "Translate";
+  }
+}
+
+$("imageBtn").onclick = () => $("imageInput").click();
+$("imageInput").addEventListener("change", () => {
+  const file = $("imageInput").files[0];
+  $("imageInput").value = "";
+  translateImage(file);
+});
+// Pasting a screenshot into the text box translates it.
+$("input").addEventListener("paste", (e) => {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  for (const item of items) {
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      e.preventDefault();
+      translateImage(item.getAsFile());
+      return;
+    }
+  }
+});
+
+// =========================================================================
+// FILE TRANSLATION: PDF, Word (.docx) and text files
+// =========================================================================
+
+const DOC_PIECE_CHARS = 6000;     // one request's worth of text
+const DOC_MAX_CHARS = 120000;     // longest text document translated in one go
+const DOC_MAX_PDF = 3 * 1024 * 1024;
+let docJob = 0;
+let docResult = "";
+let docName = "document";
+
+// Reads one file out of a .zip (a .docx is a zip) without any library.
+async function unzipEntry(buffer, wanted) {
+  const view = new DataView(buffer);
+  let end = buffer.byteLength - 22;
+  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end -= 1;
+  if (end < 0) throw new Error("That file is not a valid Word document.");
+  const count = view.getUint16(end + 10, true);
+  let at = view.getUint32(end + 16, true);
+  const decoder = new TextDecoder();
+  for (let n = 0; n < count && at + 46 <= buffer.byteLength; n++) {
+    if (view.getUint32(at, true) !== 0x02014b50) break;
+    const method = view.getUint16(at + 10, true);
+    const packed = view.getUint32(at + 20, true);
+    const nameLen = view.getUint16(at + 28, true);
+    const extraLen = view.getUint16(at + 30, true);
+    const commentLen = view.getUint16(at + 32, true);
+    const local = view.getUint32(at + 42, true);
+    const name = decoder.decode(new Uint8Array(buffer, at + 46, nameLen));
+    if (name === wanted) {
+      const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+      const data = new Uint8Array(buffer, start, packed);
+      if (method === 0) return data.slice().buffer;
+      if (method !== 8 || typeof DecompressionStream !== "function") {
+        throw new Error("This browser cannot open Word files. Save the document as PDF and try again.");
+      }
+      const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      return new Response(stream).arrayBuffer();
+    }
+    at += 46 + nameLen + extraLen + commentLen;
+  }
+  throw new Error("That file is not a valid Word document.");
+}
+
+// The text of a Word document, with headings and list items marked as Markdown.
+async function docxToText(file) {
+  const xml = new TextDecoder().decode(await unzipEntry(await file.arrayBuffer(), "word/document.xml"));
+  const doc = new DOMParser().parseFromString(xml, "application/xml");
+  const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const out = [];
+  const paragraphs = doc.getElementsByTagNameNS(W, "p");
+  for (const para of paragraphs) {
+    let text = "";
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType !== 1 || child.namespaceURI !== W) continue;
+        if (child.localName === "t") text += child.textContent;
+        else if (child.localName === "tab") text += "\t";
+        else if (child.localName === "br" || child.localName === "cr") text += "\n";
+        else if (child.localName !== "pPr" && child.localName !== "rPr") walk(child);
+      }
+    };
+    walk(para);
+    text = text.trim();
+    if (!text) continue;
+    const styleNode = para.getElementsByTagNameNS(W, "pStyle")[0];
+    const style = styleNode ? styleNode.getAttributeNS(W, "val") || styleNode.getAttribute("w:val") || "" : "";
+    const heading = /^(?:Heading|berschrift|Titre)?\s*([1-6])$/i.exec(style.replace(/^Heading/i, "Heading "));
+    if (/^title$/i.test(style)) text = "# " + text;
+    else if (/^heading/i.test(style) && heading) text = "#".repeat(Number(heading[1])) + " " + text;
+    else if (para.getElementsByTagNameNS(W, "numPr").length) text = "- " + text;
+    out.push(text);
+  }
+  return out.join("\n\n");
+}
+
+// Splits a long text at paragraph breaks into pieces small enough for one request.
+function splitIntoPieces(text) {
+  const pieces = [];
+  let current = "";
+  const push = () => {
+    if (current.trim()) pieces.push(current.trim());
+    current = "";
+  };
+  text.split(/\n{2,}/).forEach((para) => {
+    let rest = para;
+    while (rest.length > DOC_PIECE_CHARS) {
+      // one enormous paragraph: cut at a line or sentence end where possible
+      const window_ = rest.slice(0, DOC_PIECE_CHARS);
+      const cut = Math.max(window_.lastIndexOf("\n"), window_.lastIndexOf(". "), window_.lastIndexOf("。")) + 1 || DOC_PIECE_CHARS;
+      push();
+      pieces.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut);
+    }
+    if (current.length + rest.length + 2 > DOC_PIECE_CHARS) push();
+    current += (current ? "\n\n" : "") + rest;
+  });
+  push();
+  return pieces;
+}
+
+// A small Markdown reader: headings, lists, tables, bold and paragraphs.
+function renderMarkdownInto(holder, markdown) {
+  holder.textContent = "";
+  const inline = (node, text) => {
+    String(text).split(/(\*\*[^*]+\*\*)/).forEach((bit) => {
+      if (/^\*\*[^*]+\*\*$/.test(bit)) {
+        const strong = document.createElement("strong");
+        strong.textContent = bit.slice(2, -2);
+        node.append(strong);
+      } else if (bit) {
+        node.append(bit);
+      }
+    });
+  };
+  let list = null;
+  let table = null;
+  let para = null;
+  const close = () => {
+    list = null;
+    table = null;
+    para = null;
+  };
+  String(markdown || "").split("\n").forEach((raw) => {
+    const line = raw.trimEnd();
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const item = /^\s*(?:[-*•]|\d+[.)])\s+(.*)$/.exec(line);
+    if (!line.trim()) {
+      close();
+    } else if (heading) {
+      close();
+      const h = document.createElement(heading[1].length === 1 ? "h2" : heading[1].length === 2 ? "h3" : "h4");
+      h.dir = "auto";
+      inline(h, heading[2]);
+      holder.append(h);
+    } else if (/^\s*\|.*\|\s*$/.test(line)) {
+      if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) return; // the |---|---| row
+      if (!table) {
+        close();
+        table = document.createElement("table");
+        holder.append(table);
+      }
+      const row = document.createElement("tr");
+      line.trim().slice(1, -1).split("|").forEach((cell) => {
+        const td = document.createElement(table.rows.length ? "td" : "th");
+        td.dir = "auto";
+        inline(td, cell.trim());
+        row.append(td);
+      });
+      table.append(row);
+    } else if (item) {
+      if (!list) {
+        close();
+        list = document.createElement("ul");
+        holder.append(list);
+      }
+      const li = document.createElement("li");
+      li.dir = "auto";
+      inline(li, item[1]);
+      list.append(li);
+    } else {
+      if (!para) {
+        close();
+        para = document.createElement("p");
+        para.dir = "auto";
+        holder.append(para);
+      } else {
+        para.append(document.createElement("br"));
+      }
+      inline(para, line);
+    }
+  });
+}
+
+function setDocActions(on) {
+  ["docPdf", "docDownload", "docCopy"].forEach((id) => {
+    $(id).disabled = !on;
+  });
+}
+
+async function documentRequest(payload, job) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await callTranslateApi(payload);
+    } catch (err) {
+      if (!(err && err.status === 429) || attempt >= 3 || job !== docJob) throw err;
+      $("docStatus").textContent = "Gemini's limit is reached. Waiting 20 seconds, then carrying on…";
+      await new Promise((done) => setTimeout(done, 20000));
+    }
+  }
+}
+
+async function translateFile(file) {
+  if (!file) return;
+  const job = ++docJob;
+  const name = file.name || "document";
+  const ext = (name.match(/\.([a-z0-9]+)$/i) || ["", ""])[1].toLowerCase();
+  docName = name.replace(/\.[a-z0-9]+$/i, "");
+  docResult = "";
+  $("docTitle").textContent = name;
+  $("docBody").textContent = "";
+  $("docStatus").textContent = "Reading the file…";
+  $("docStatus").classList.remove("hidden");
+  setDocActions(false);
+  $("docModal").classList.remove("hidden");
+  const base = { mode: "document", from: src.code, to: dst.code, tone };
+  try {
+    if (ext === "pdf" || file.type === "application/pdf") {
+      if (file.size > DOC_MAX_PDF) {
+        throw new Error(`PDFs up to 3 MB can be translated. This one is ${(file.size / 1048576).toFixed(1)} MB.`);
+      }
+      $("docStatus").textContent = `Translating the PDF into ${dst.name}… this can take up to a minute.`;
+      const res = await documentRequest({ ...base, file: await blobToBase64(file), mimeType: "application/pdf" }, job);
+      if (job !== docJob) return;
+      docResult = res.translation || "";
+      renderMarkdownInto($("docBody"), docResult);
+      $("docStatus").textContent = res.cut
+        ? "The document was long: the translation stops before the end. Split the PDF to get the rest."
+        : "";
+    } else {
+      let text;
+      if (ext === "docx") text = await docxToText(file);
+      else if (["txt", "md", "markdown", "srt", "vtt", "csv", "log", "json", "html", "htm", "xml"].includes(ext) || file.type.startsWith("text/")) text = await file.text();
+      else throw new Error("That file type isn't supported. Use a PDF, a Word file (.docx) or a text file.");
+      text = text.replace(/\r\n?/g, "\n").trim();
+      if (!text) throw new Error("No text was found in that file.");
+      if (text.length > DOC_MAX_CHARS) {
+        throw new Error(`That document is too long (${Math.round(text.length / 1000)}k characters; the limit is ${DOC_MAX_CHARS / 1000}k). Split it and try again.`);
+      }
+      const pieces = splitIntoPieces(text);
+      const done = [];
+      for (let n = 0; n < pieces.length; n++) {
+        if (job !== docJob) return;
+        $("docStatus").textContent =
+          pieces.length > 1 ? `Translating part ${n + 1} of ${pieces.length} into ${dst.name}…` : `Translating into ${dst.name}…`;
+        const res = await documentRequest({ ...base, text: pieces[n] }, job);
+        if (job !== docJob) return;
+        done.push(res.translation || "");
+        docResult = done.join("\n\n");
+        renderMarkdownInto($("docBody"), docResult);
+      }
+      $("docStatus").textContent = "";
+    }
+    $("docStatus").classList.toggle("hidden", !$("docStatus").textContent);
+    setDocActions(Boolean(docResult));
+  } catch (err) {
+    if (job !== docJob) return;
+    $("docStatus").textContent = (err && err.message) || "The file could not be translated.";
+    setDocActions(Boolean(docResult)); // keep whatever was translated before the failure
+  }
+}
+
+$("fileBtn").onclick = () => $("fileInput").click();
+$("fileInput").addEventListener("change", () => {
+  const file = $("fileInput").files[0];
+  $("fileInput").value = "";
+  translateFile(file);
+});
+$("closeDoc").onclick = () => {
+  docJob += 1; // stops a translation that is still running
+  $("docModal").classList.add("hidden");
+};
+$("docCopy").onclick = () => {
+  navigator.clipboard.writeText(docResult).then(
+    () => toast("Translation copied"),
+    () => toast("Copy unavailable")
+  );
+};
+$("docDownload").onclick = () => downloadText(docResult, `${docName} (${dst.name}).md`);
+$("docPdf").onclick = () => {
+  renderMarkdownInto($("printArea"), docResult);
+  printArea(`${docName} (${dst.name})`);
+};
 
 render();

@@ -87,6 +87,14 @@
         <button class="icon-btn" id="focusKeyboard" aria-label="Focus keyboard" title="Type text" type="button">
           <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 15.5h6"/></svg>
         </button>
+        <button class="icon-btn" id="imageBtn" aria-label="Translate a photo or image" title="Translate a photo, screenshot or image" type="button">
+          <svg viewBox="0 0 24 24"><path d="M4 7h3l2-2.5h6L17 7h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>
+        </button>
+        <button class="icon-btn" id="fileBtn" aria-label="Translate a file" title="Translate a PDF, Word or text file" type="button">
+          <svg viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>
+        </button>
+        <input type="file" id="imageInput" accept="image/*" hidden>
+        <input type="file" id="fileInput" accept=".pdf,.docx,.txt,.md,.srt,.vtt,.csv,application/pdf,text/plain" hidden>
         <span class="sep"></span>
         <button class="mic-btn" id="micBtn" aria-label="Start patient voice recording" title="Patient voice input (never stops mid-pause)" type="button">
           <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/></svg>
@@ -165,6 +173,12 @@
 
   <!-- VIEW: FULL HISTORY -->
   <section id="view-history" class="hidden">
+    <div id="sessionBlock" class="hidden">
+      <div class="section-header">
+        <h2>Live conversations</h2>
+      </div>
+      <div id="sessionList"></div>
+    </div>
     <div class="section-header">
       <h2>All History</h2>
       <button class="text-danger-btn" id="clearHistoryBtn" type="button">Clear All</button>
@@ -346,6 +360,8 @@
       <button class="v-btn secondary hidden" id="liveSourceBtn" type="button">Sound: Mic</button>
       <button class="v-btn done" id="liveRepliesBtn" type="button">Suggest reply</button>
       <button class="v-btn done" id="liveSummaryBtn" type="button">Summary</button>
+      <button class="v-btn secondary off" id="liveSpeakBtn" type="button">Speak: Off</button>
+      <button class="v-btn secondary off hidden" id="liveFloatBtn" type="button">Float captions</button>
       <button class="v-btn secondary" id="livePredict" type="button">Predict: Off</button>
       <button class="v-btn secondary" id="livePlanBtn" type="button">Gemini: Saver</button>
       <button class="v-btn cancel" id="liveCopy" type="button">Copy all</button>
@@ -358,7 +374,7 @@
 <div class="modal-backdrop hidden" id="summaryModal">
   <div class="modal-sheet summary-sheet">
     <div class="modal-head">
-      <h3>Meeting summary</h3>
+      <h3 id="summaryTitle">Meeting summary</h3>
       <button class="icon-btn" id="closeSummary" aria-label="Close" type="button">
         <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
@@ -369,6 +385,41 @@
       <button class="v-btn done" id="summaryPdf" type="button" disabled>Save as PDF</button>
       <button class="v-btn secondary" id="summaryDownload" type="button" disabled>Download .md</button>
       <button class="v-btn secondary" id="summaryCopy" type="button" disabled>Copy</button>
+    </div>
+    <button class="text-danger-btn hidden" id="summaryDelete" type="button">Delete this conversation</button>
+  </div>
+</div>
+
+<!-- Translated file -->
+<div class="modal-backdrop hidden" id="docModal">
+  <div class="modal-sheet summary-sheet">
+    <div class="modal-head">
+      <h3 id="docTitle">Document</h3>
+      <button class="icon-btn" id="closeDoc" aria-label="Close" type="button">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <p class="summary-wait" id="docStatus"></p>
+    <div class="summary-body doc-body" id="docBody"></div>
+    <div class="summary-actions">
+      <button class="v-btn done" id="docPdf" type="button" disabled>Save as PDF</button>
+      <button class="v-btn secondary" id="docDownload" type="button" disabled>Download .md</button>
+      <button class="v-btn secondary" id="docCopy" type="button" disabled>Copy</button>
+    </div>
+  </div>
+</div>
+
+<!-- Passcode (only when the site owner has set one) -->
+<div class="modal-backdrop hidden" id="codeModal">
+  <div class="modal-sheet">
+    <div class="modal-head">
+      <h3>Passcode</h3>
+    </div>
+    <p class="modal-desc" id="codeDesc">This translator is private. Enter the passcode to use it.</p>
+    <input class="code-input" id="codeInput" type="password" autocomplete="off" aria-label="Passcode">
+    <div class="summary-actions">
+      <button class="v-btn done" id="codeSave" type="button">Continue</button>
+      <button class="v-btn secondary" id="codeCancel" type="button">Cancel</button>
     </div>
   </div>
 </div>
