@@ -25,6 +25,10 @@ function geminiUrl(model) {
 // Set GEMINI_THINKING to LOW, MEDIUM or HIGH to trade speed for depth.
 const THINKING_LEVEL = (process.env.GEMINI_THINKING || "MINIMAL").toUpperCase();
 
+// Listening needs a little more care than translating text: with no reasoning at
+// all the model is more likely to "hear" words in silence or noise.
+const AUDIO_THINKING = (process.env.GEMINI_AUDIO_THINKING || "LOW").toUpperCase();
+
 const MAX_TEXT_CHARS = 5000;
 const MAX_AUDIO_BASE64_CHARS = 4200000; // about 3 MB of audio
 
@@ -97,10 +101,10 @@ function parseModelJson(text) {
   return JSON.parse(cleaned);
 }
 
-async function callGemini(apiKey, model, parts, withThinkingLevel, asJson) {
+async function callGemini(apiKey, model, parts, withThinkingLevel, asJson, thinkingLevel) {
   const generationConfig = asJson ? { responseMimeType: "application/json" } : {};
   if (withThinkingLevel) {
-    generationConfig.thinkingConfig = { thinkingLevel: THINKING_LEVEL };
+    generationConfig.thinkingConfig = { thinkingLevel: thinkingLevel || THINKING_LEVEL };
   }
   const response = await fetch(geminiUrl(model), {
     method: "POST",
@@ -136,7 +140,7 @@ async function askGemini(apiKey, parts, options) {
   let response;
   let data;
   for (let n = 0; n < models.length; n++) {
-    ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson));
+    ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson, options && options.thinking));
 
     // A model that does not take a thinking level rejects the setting:
     // ask again without it rather than failing the translation.
@@ -234,7 +238,7 @@ module.exports = async function handler(req, res) {
 
       // Either of the two languages may be spoken: Gemini works out which.
       if (body.auto === true) {
-        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. First decide whether a person is actually speaking in the recording. If it holds no clear speech (silence, noise, music), set "has_speech" to false and use empty strings for "transcript" and "translation": never invent words and never write timestamps.
+        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. The recording may also be silent or hold only noise. First decide whether a person is actually speaking in it. If you cannot clearly hear spoken words, set "has_speech" to false and use empty strings for "transcript" and "translation": never guess, never invent words and never write timestamps.
 Return strictly valid JSON with keys:
 - "has_speech": true only if a person can clearly be heard speaking
 - "language": code of the language spoken: "${from}" or "${to}"
@@ -244,7 +248,7 @@ Return strictly valid JSON with keys:
         const autoRaw = await askGemini(
           apiKey,
           [{ inlineData: { data: audio, mimeType } }, { text: autoPrompt }],
-          { live: body.live === true }
+          { live: body.live === true, thinking: AUDIO_THINKING }
         );
         const heardAuto = parseModelJson(autoRaw);
         const autoTranscript = heardAuto.has_speech === false ? "" : spokenWords(heardAuto.transcript);
@@ -266,7 +270,7 @@ Return strictly valid JSON with keys:
       const raw = await askGemini(
         apiKey,
         [{ inlineData: { data: audio, mimeType } }, { text: prompt }],
-        { live: body.live === true }
+        { live: body.live === true, thinking: AUDIO_THINKING }
       );
       const parsed = parseModelJson(raw);
       const plainTranscript = parsed.has_speech === false ? "" : spokenWords(parsed.transcript);
