@@ -8,6 +8,7 @@ environment variable and is used by `api/translate.js`.
 - `index.html`, `styles.css`, `app.js` - the app (no key field, no key in code)
 - `api/translate.js` - server function that calls Gemini with your key
 - `vercel.json` - runs the function in Tokyo (`hnd1`) and gives it up to 60 seconds for audio
+- `prefs.js` - theme and the language of the interface
 - `manifest.webmanifest`, `sw.js`, `icons/` - make the site installable as an app and let it open offline
 
 ## Protecting your Gemini quota
@@ -22,6 +23,12 @@ The site is public, so anyone with the link uses your key. Two brakes are built 
   minute and 3,000 a day. Change them with `LIMIT_PER_MINUTE` and `LIMIT_PER_DAY`.
   The counters live in the server's memory, so they slow abuse down rather than
   guarantee a cap.
+
+## Appearance
+
+Profile tab > Appearance: a light or dark theme (or follow the device), and the app's
+own language: English, Traditional Chinese or Indonesian. The translations of the
+interface live in `prefs.js`.
 
 ## Photos and files
 

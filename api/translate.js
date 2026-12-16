@@ -301,17 +301,6 @@ module.exports = async function handler(req, res) {
     // documented in two places, so both layouts are tried.
     const translationConfig = { targetLanguageCode: target, echoTargetLanguage: false };
     const layouts = [
-      // asked for only by a test of speaker labels in the stream
-      ...(body.diarize === true
-        ? [
-            {
-              model: `models/${STREAM_MODEL}`,
-              generationConfig: { responseModalities: ["AUDIO"], translationConfig },
-              inputAudioTranscription: { diarization: true },
-              outputAudioTranscription: {}
-            }
-          ]
-        : []),
       {
         model: `models/${STREAM_MODEL}`,
         generationConfig: { responseModalities: ["AUDIO"], translationConfig },

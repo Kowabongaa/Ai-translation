@@ -12,6 +12,15 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Translator">
+  <script>
+    // Theme first, so the page never flashes the wrong colours.
+    (function () {
+      var t = "system";
+      try { t = localStorage.getItem("tr_theme") || "system"; } catch (e) {}
+      var dark = t === "dark" || (t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -230,6 +239,26 @@
     </div>
 
     <div class="glossary-card">
+      <h3>Appearance</h3>
+      <label class="pref-row">
+        <span>Theme</span>
+        <select id="themeSelect">
+          <option value="system">Match the device</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
+      <label class="pref-row">
+        <span>App language</span>
+        <select id="uiLangSelect" data-noi18n>
+          <option value="en">English</option>
+          <option value="zh-TW">中文 (繁體)</option>
+          <option value="id">Bahasa Indonesia</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="glossary-card">
       <h3>Glossary</h3>
       <p class="muted-sub">One term per line. Write <code>term = translation</code> to fix how a term is translated, or just a name to keep it unchanged. Gemini follows it in every translation, including Live mode.</p>
       <textarea id="glossaryInput" rows="6" maxlength="1500" spellcheck="false" dir="auto"
@@ -429,6 +458,7 @@
 
 <div class="toast" id="toast"></div>
 
+<script type="module" src="prefs.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
