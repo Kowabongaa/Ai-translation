@@ -329,7 +329,7 @@ module.exports = async function handler(req, res) {
             uses: 1,
             expireTime: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
             newSessionExpireTime: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
-            bidiGenerateContentSetup: { setup: layouts[layout] }
+            bidiGenerateContentSetup: layouts[layout]
           })
         });
         tokenData = await tokenResponse.json().catch(() => null);
