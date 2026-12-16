@@ -541,11 +541,13 @@ function startContinuousSpeechRecognition() {
 // Given silence, the model can invent words, so silent recordings are not sent.
 let micMeterCtx = null;
 let micMeterTimer = null;
-let micVoiceTicks = -1; // tenths of a second with voice; -1 when it cannot be measured
+let micVoiceTicks = 0;  // tenths of a second with voice in this recording
+let micMeterOk = false; // the meter really measured sound (its audio context was running)
 
 function startVoiceMeter(stream) {
   stopVoiceMeter();
-  micVoiceTicks = -1;
+  micVoiceTicks = 0;
+  micMeterOk = false;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     micMeterCtx = new AudioCtx();
@@ -553,8 +555,11 @@ function startVoiceMeter(stream) {
     analyser.fftSize = 1024;
     micMeterCtx.createMediaStreamSource(stream).connect(analyser);
     const samples = new Float32Array(analyser.fftSize);
-    micVoiceTicks = 0;
+    try { micMeterCtx.resume(); } catch {}
     micMeterTimer = setInterval(() => {
+      // A suspended audio context reads pure silence, which would look like "no speech".
+      if (!micMeterCtx || micMeterCtx.state !== "running") return;
+      micMeterOk = true;
       if (isPaused) return;
       analyser.getFloatTimeDomainData(samples);
       let sum = 0;
@@ -562,7 +567,7 @@ function startVoiceMeter(stream) {
       if (Math.sqrt(sum / samples.length) >= 0.012) micVoiceTicks += 1;
     }, 100);
   } catch {
-    micVoiceTicks = -1;
+    micMeterOk = false;
   }
 }
 
@@ -722,7 +727,7 @@ async function finishVoiceRecording() {
       toast("Recording too short");
       return;
     }
-    if (micVoiceTicks >= 0 && micVoiceTicks < 3) {
+    if (micMeterOk && micVoiceTicks < 2) {
       toast("No speech detected. Check the microphone and try again.");
       return;
     }
@@ -1057,6 +1062,7 @@ const LIVE_CLIP_MAX_MS = 15000;     // longest phrase sent in one piece
 let liveLevelNow = 0;
 let liveVadTimer = null;
 let liveNoise = 0;                  // running estimate of the room's background level
+let liveLevelsOk = false;           // loudness readings are live (the audio context is running)
 const LIVE_MIN_VOICE_TICKS = 4;     // a clip needs about 0.4 s of voice before it is worth sending
 
 // A sound counts as voice when it is clearly above the room's background noise.
@@ -1280,7 +1286,7 @@ function liveWatchdog() {
         setLiveHint(`Nothing heard yet. Make sure ${src.name} is the language being spoken (Swap languages changes it). Still nothing? Tap here to listen with AI Audio instead.`, true);
       }
     }
-  } else if (liveEngine === "chunks" && liveAudioCtx && waited > LIVE_HINT_AFTER && liveLoudest < LIVE_SILENCE_LEVEL) {
+  } else if (liveEngine === "chunks" && liveAudioCtx && liveLevelsOk && waited > LIVE_HINT_AFTER && liveLoudest < LIVE_SILENCE_LEVEL) {
     setLiveHint("The microphone is silent. Check that the right microphone is selected and not muted (the icon in the address bar), then Pause and Resume.", false);
   }
 }
@@ -1920,7 +1926,12 @@ async function startLiveChunks() {
     analyser.fftSize = 1024;
     liveAudioCtx.createMediaStreamSource(liveStream).connect(analyser);
     const samples = new Float32Array(analyser.fftSize);
+    try { liveAudioCtx.resume(); } catch {}
+    liveLevelsOk = liveAudioCtx.state === "running";
     liveLevelTimer = setInterval(() => {
+      // A suspended audio context reads pure silence: never mistake that for a quiet room.
+      liveLevelsOk = Boolean(liveAudioCtx) && liveAudioCtx.state === "running";
+      if (!liveLevelsOk) return;
       analyser.getFloatTimeDomainData(samples);
       let sum = 0;
       for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
@@ -1957,7 +1968,7 @@ function recordLiveChunk() {
     if (e.data && e.data.size > 0) pieces.push(e.data);
   };
   recorder.onstop = () => {
-    const hadLevels = Boolean(liveAudioCtx);
+    const hadLevels = Boolean(liveAudioCtx) && liveLevelsOk;
     recordLiveChunk(); // start the next clip before handling this one
     const blob = new Blob(pieces, { type: recorder.mimeType || "audio/webm" });
     // Only clips that really contain a voice are sent: given silence or a short
@@ -1973,7 +1984,7 @@ function recordLiveChunk() {
 
   clearTimeout(liveChunkTimer);
   clearInterval(liveVadTimer);
-  if (!liveAudioCtx) {
+  if (!liveAudioCtx || !liveLevelsOk) {
     // No loudness reading: fall back to fixed-length clips.
     liveChunkTimer = setTimeout(stop, Math.max(LIVE_CHUNK_MS, Math.ceil(60000 / livePlan().perMinute)));
     return;
