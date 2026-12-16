@@ -1013,6 +1013,13 @@ const LIVE_PAUSE_MS = 700;          // this much quiet ends a phrase
 const LIVE_CLIP_MAX_MS = 15000;     // longest phrase sent in one piece
 let liveLevelNow = 0;
 let liveVadTimer = null;
+let liveNoise = 0;                  // running estimate of the room's background level
+const LIVE_MIN_VOICE_TICKS = 4;     // a clip needs about 0.4 s of voice before it is worth sending
+
+// A sound counts as voice when it is clearly above the room's background noise.
+function liveVoiceLevel() {
+  return Math.max(LIVE_SILENCE_LEVEL, liveNoise * 3);
+}
 
 function twoWayActive() {
   return liveTwoWay && livePlanKey !== "off";
@@ -1876,6 +1883,7 @@ async function startLiveChunks() {
       for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
       const level = Math.sqrt(sum / samples.length);
       liveLevelNow = level;
+      if (level < liveVoiceLevel()) liveNoise = liveNoise ? liveNoise * 0.95 + level * 0.05 : level;
       liveChunkPeak = Math.max(liveChunkPeak, level);
       liveLoudest = Math.max(liveLoudest, level);
       if (level >= LIVE_SILENCE_LEVEL && !$("liveHint").classList.contains("hidden") && $("liveHint").disabled) setLiveHint("");
@@ -1900,16 +1908,19 @@ function recordLiveChunk() {
   }
   liveChunkRecorder = recorder;
   liveChunkPeak = 0;
+  let loudTicks = 0; // tenths of a second with voice in this clip
   const pieces = [];
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) pieces.push(e.data);
   };
   recorder.onstop = () => {
-    const peak = liveChunkPeak;
+    const hadLevels = Boolean(liveAudioCtx);
     recordLiveChunk(); // start the next clip before handling this one
     const blob = new Blob(pieces, { type: recorder.mimeType || "audio/webm" });
-    const loudEnough = !liveAudioCtx || peak >= LIVE_SILENCE_LEVEL;
-    if (liveOn && blob.size > 1500 && loudEnough) sendLiveChunk(blob);
+    // Only clips that really contain a voice are sent: given silence or a short
+    // noise, the model can invent words that nobody said.
+    const voiced = !hadLevels || loudTicks >= LIVE_MIN_VOICE_TICKS;
+    if (liveOn && blob.size > 1500 && voiced) sendLiveChunk(blob);
   };
   recorder.start();
   const startedAt = Date.now();
@@ -1927,7 +1938,6 @@ function recordLiveChunk() {
 
   // Follow the voice: a clip ends when the speaker pauses, so each request holds
   // one whole phrase and words are not cut in half.
-  let loudTicks = 0;
   let speechAt = 0;
   let lastLoudAt = 0;
   liveVadTimer = setInterval(() => {
@@ -1936,7 +1946,7 @@ function recordLiveChunk() {
       return;
     }
     const now = Date.now();
-    if (liveLevelNow >= LIVE_SILENCE_LEVEL) {
+    if (liveLevelNow >= liveVoiceLevel()) {
       loudTicks += 1;
       lastLoudAt = now;
       if (!speechAt && loudTicks >= 2) {
@@ -1951,6 +1961,12 @@ function recordLiveChunk() {
     }
     const canSend = liveCanSpend() && now >= liveBackoffUntil && liveChunkQueue < 2;
     const paused = now - lastLoudAt >= LIVE_PAUSE_MS && now - speechAt >= 600;
+    if (paused && loudTicks < LIVE_MIN_VOICE_TICKS) {
+      // a click or a cough, not speech: forget it and keep listening
+      if (!liveInterim) $("liveNowSrc").textContent = "Listening…";
+      stop();
+      return;
+    }
     if ((paused && canSend) || (clipMs >= LIVE_CLIP_MAX_MS && canSend) || clipMs >= 28000) {
       $("liveNowSrc").textContent = "Translating…";
       stop();

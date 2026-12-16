@@ -234,8 +234,9 @@ module.exports = async function handler(req, res) {
 
       // Either of the two languages may be spoken: Gemini works out which.
       if (body.auto === true) {
-        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. If the recording holds no clear speech (silence, noise, music), use empty strings for "transcript" and "translation": never invent words and never write timestamps.
+        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. First decide whether a person is actually speaking in the recording. If it holds no clear speech (silence, noise, music), set "has_speech" to false and use empty strings for "transcript" and "translation": never invent words and never write timestamps.
 Return strictly valid JSON with keys:
+- "has_speech": true only if a person can clearly be heard speaking
 - "language": code of the language spoken: "${from}" or "${to}"
 - "transcript": full accurate transcription of the spoken audio
 - "translation": natural translation into the other language
@@ -246,7 +247,7 @@ Return strictly valid JSON with keys:
           { live: body.live === true }
         );
         const heardAuto = parseModelJson(autoRaw);
-        const autoTranscript = spokenWords(heardAuto.transcript);
+        const autoTranscript = heardAuto.has_speech === false ? "" : spokenWords(heardAuto.transcript);
         return send(res, 200, {
           language: heardAuto.language === to ? to : from,
           transcript: autoTranscript,
@@ -255,8 +256,9 @@ Return strictly valid JSON with keys:
         });
       }
 
-      const prompt = `Listen carefully to the entire audio recording. The speaker is speaking in ${fromLabel} and may pause between thoughts—transcribe everything they said accurately, then translate it into ${toLabel} with a ${tone} tone.
+      const prompt = `Listen carefully to the entire audio recording. The speaker is speaking in ${fromLabel} and may pause between thoughts—transcribe everything they said accurately, then translate it into ${toLabel} with a ${tone} tone. First decide whether a person is actually speaking: if the recording holds no clear speech (silence, noise, music), set "has_speech" to false and use empty strings, never invented words or timestamps.
 Return strictly valid JSON with keys:
+- "has_speech": true only if a person can clearly be heard speaking
 - "transcript": full accurate transcription of the spoken audio
 - "translation": natural translation in ${LANGUAGES[to]}
 - "note": optional brief phrasing note (or "")`;
@@ -267,7 +269,7 @@ Return strictly valid JSON with keys:
         { live: body.live === true }
       );
       const parsed = parseModelJson(raw);
-      const plainTranscript = spokenWords(parsed.transcript);
+      const plainTranscript = parsed.has_speech === false ? "" : spokenWords(parsed.transcript);
       return send(res, 200, {
         transcript: plainTranscript,
         translation: plainTranscript ? spokenWords(parsed.translation) : "",
