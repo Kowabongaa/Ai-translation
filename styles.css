@@ -1381,3 +1381,252 @@ nav button.on::after {
 .live-actions .v-btn.hidden {
   display: none;
 }
+
+/* glossary */
+.glossary-card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  padding: 16px;
+  margin-top: 16px;
+}
+
+.glossary-card h3 {
+  font-size: 16px;
+  color: var(--navy);
+}
+
+.glossary-card code {
+  background: var(--blue-soft);
+  color: var(--navy);
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.glossary-card textarea {
+  width: 100%;
+  height: auto;
+  min-height: 120px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg);
+  font-size: 15px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.glossary-card textarea::placeholder {
+  font-size: 15px;
+}
+
+.glossary-count {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 6px;
+  min-height: 15px;
+}
+
+/* a recorded part that Gemini has not answered yet */
+.live-seg.waiting {
+  cursor: default;
+}
+
+.live-seg.waiting .live-seg-src {
+  font-style: italic;
+  color: #9aa3bb;
+}
+
+/* ---- speakers ---- */
+.live-seg-who {
+  display: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 2px 10px;
+  margin-bottom: 4px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  background: #e8effd;
+  color: #1a4fc9;
+}
+
+.live-feed.show-speakers .live-seg-who:not(.hidden) {
+  display: inline-block;
+}
+
+.live-seg-who[data-tone="2"] { background: #fde8ec; color: #b3263a; }
+.live-seg-who[data-tone="3"] { background: #e3f5ec; color: #0e7a43; }
+.live-seg-who[data-tone="4"] { background: #fdf0db; color: #94600a; }
+.live-seg-who[data-tone="5"] { background: #efe7fb; color: #5b34b0; }
+.live-seg-who[data-tone="6"] { background: #e1f3f6; color: #0d6b7c; }
+
+.live-who-input {
+  display: block;
+  width: 150px;
+  border: 1.5px solid var(--blue);
+  border-radius: 999px;
+  padding: 2px 10px;
+  margin-bottom: 4px;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.live-seg.mine .live-who-input {
+  margin-left: auto;
+}
+
+/* ---- meeting summary ---- */
+#summaryModal {
+  z-index: 60; /* above the Live screen */
+}
+
+.summary-sheet {
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.summary-langs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.summary-lang {
+  flex: 1;
+  border: 1.5px solid var(--line);
+  background: #fff;
+  border-radius: 14px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.summary-lang.on {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.summary-body {
+  overflow-y: auto;
+  min-height: 120px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.summary-body h3 {
+  font-size: 19px;
+  margin-bottom: 6px;
+}
+
+.summary-body h4 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 14px 0 4px;
+}
+
+.summary-body ul {
+  padding-left: 20px;
+}
+
+.summary-body li {
+  margin: 3px 0;
+}
+
+.summary-wait,
+.summary-meta {
+  color: var(--muted);
+}
+
+.summary-wait {
+  margin-bottom: 10px;
+}
+
+.summary-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.summary-actions .v-btn {
+  flex: 1;
+  white-space: nowrap;
+}
+
+.summary-actions .v-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ---- printing a summary (Save as PDF) ---- */
+#printArea {
+  display: none;
+}
+
+@media print {
+  html,
+  body {
+    height: auto !important;
+    background: #fff !important;
+    display: block !important;
+  }
+
+  body > *:not(#printArea) {
+    display: none !important;
+  }
+
+  #printArea {
+    display: block;
+    color: #000;
+    font-size: 11.5pt;
+    line-height: 1.5;
+  }
+
+  #printArea h1 {
+    font-size: 20pt;
+    margin-bottom: 4pt;
+  }
+
+  #printArea h2 {
+    font-size: 13pt;
+    margin: 16pt 0 5pt;
+    break-after: avoid;
+  }
+
+  #printArea p {
+    margin: 0 0 6pt;
+  }
+
+  #printArea ul {
+    padding-left: 18pt;
+    margin: 0 0 6pt;
+  }
+
+  #printArea .summary-meta {
+    color: #555;
+  }
+
+  #printArea .print-line {
+    margin-bottom: 7pt;
+    break-inside: avoid;
+  }
+
+  #printArea .print-line p {
+    margin: 0;
+  }
+
+  #printArea .print-translation {
+    color: #444;
+  }
+}

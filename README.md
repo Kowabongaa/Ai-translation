@@ -8,6 +8,26 @@ environment variable and is used by `api/translate.js`.
 - `index.html`, `styles.css`, `app.js` - the app (no key field, no key in code)
 - `api/translate.js` - server function that calls Gemini with your key
 - `vercel.json` - runs the function in Tokyo (`hnd1`) and gives it up to 60 seconds for audio
+- `manifest.webmanifest`, `sw.js`, `icons/` - make the site installable as an app and let it open offline
+
+## Languages
+
+20 languages: English, Chinese (Traditional and Simplified), Japanese, Korean,
+Indonesian, Malay, Thai, Vietnamese, Filipino, Hindi, Arabic, Spanish, Portuguese,
+French, German, Italian, Dutch, Russian and Turkish. The source can also be
+**Detect language**: type or speak anything and Gemini works out the language.
+
+## Glossary
+
+Profile tab > Glossary. One term per line: `term = translation` fixes how a term is
+translated, a bare name is kept exactly as written. It is stored in the browser and
+sent with every request, Live mode and summaries included.
+
+## Install as an app
+
+Profile tab > Install as an app (or the browser menu > Install app / Add to Home
+screen). The app itself is saved on the device, so it opens without a connection;
+translations still need the internet unless the engine is set to "on this device".
 
 ## Deploy
 
@@ -96,9 +116,25 @@ sentences.
   the sentence will continue and shows it on a yellow "Guess" line. It is a guess,
   not what was said. At most one request every 3 seconds, and never more than half
   of the plan's allowance.
-- It hears the device microphone. For an online call, play the call through
-  speakers, not headphones.
-- One spoken language at a time. Use **Swap languages** when the other side talks.
+- **Sound** (desktop Chrome and Edge): Mic, Call audio, or Mic + call. Call audio
+  asks you to share a browser tab (tick "Also share tab audio") and translates the
+  sound of that tab directly, so headphones are fine. On Windows a whole screen can
+  be shared with system audio; on a Mac only tabs carry sound. Needs Gemini.
+  On phones the button is hidden: play the call through the speaker instead.
+- **Summary** (button): Gemini writes minutes of the conversation so far (overview,
+  key points, decisions, action items, open questions) in either language. Save as
+  PDF (through the browser's print dialog), download as Markdown, or copy. The PDF
+  and the Markdown file include the full two-language transcript.
+- **Speakers.** When sound goes to Gemini as clips (two-way mode, call audio, or
+  AI Audio), voices are told apart by their pitch and each line gets a name chip
+  once a second voice is heard. Tap a chip to rename that speaker. Voices of
+  similar pitch are not told apart. With Mic + call, your own lines are marked You.
+- **Keeping up.** Recording never waits for Gemini. Speech is cut at pauses into
+  clips sized for the plan (Fast: up to 4 s, Balanced: up to 7 s, Saver: up to
+  12 s), clips wait in line when Gemini is slow, and lines always appear in the
+  order they were said. For non-stop speech such as a video, Fast follows closest.
+- With two-way off, one spoken language at a time. Use **Swap languages** when the
+  other side talks.
 - Each phrase is one Gemini request. A long meeting can exceed the free tier's
   limits; when that happens the app keeps the words and translates them once the
   limit clears.
@@ -106,6 +142,7 @@ sentences.
 ## Limits built in
 
 - Text: 5,000 characters per request
+- Summary: the most recent 38,000 characters of a conversation
 - AI Audio recordings: about 3 MB of audio, roughly 10 minutes at the app's recording quality (Live Mic has no such limit)
 - The function only answers requests coming from the site's own pages
 

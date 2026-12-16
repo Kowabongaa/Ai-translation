@@ -4,6 +4,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>AI Translator</title>
+  <meta name="description" content="Voice and text translation with live meeting mode, summaries and suggested replies.">
+  <meta name="theme-color" content="#1f5eea">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Translator">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -50,7 +58,7 @@
 
     <div class="input-card" id="inputCard">
       <div class="textarea-wrap">
-        <textarea id="input" placeholder="Type or tap mic to speak at your own pace..." aria-label="Text to translate"></textarea>
+        <textarea id="input" dir="auto" placeholder="Type or tap mic to speak at your own pace..." aria-label="Text to translate"></textarea>
         <button class="clear-btn hidden" id="clearInput" aria-label="Clear text" type="button">
           <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
@@ -113,7 +121,7 @@
             </button>
           </span>
         </div>
-        <p class="res-text placeholder" id="r1Text">請輸入要翻譯的內容...</p>
+        <p class="res-text placeholder" id="r1Text" dir="auto">請輸入要翻譯的內容...</p>
         <p class="res-note hidden" id="r1Note"></p>
       </div>
 
@@ -131,7 +139,7 @@
             </button>
           </span>
         </div>
-        <p class="res-text placeholder" id="r2Text">Please enter the text to be translated...</p>
+        <p class="res-text placeholder" id="r2Text" dir="auto">Please enter the text to be translated...</p>
       </div>
     </div>
 
@@ -205,6 +213,20 @@
         </div>
         <input type="checkbox" id="autoTranslateVoice" checked>
       </label>
+    </div>
+
+    <div class="glossary-card">
+      <h3>Glossary</h3>
+      <p class="muted-sub">One term per line. Write <code>term = translation</code> to fix how a term is translated, or just a name to keep it unchanged. Gemini follows it in every translation, including Live mode.</p>
+      <textarea id="glossaryInput" rows="6" maxlength="1500" spellcheck="false" dir="auto"
+        aria-label="Glossary" placeholder="Acme Robotics&#10;purchase order = 採購單&#10;Q3 = 第三季"></textarea>
+      <p class="glossary-count" id="glossaryCount"></p>
+    </div>
+
+    <div class="glossary-card">
+      <h3>Install as an app</h3>
+      <p class="muted-sub" id="installHint"></p>
+      <button class="v-btn done hidden" id="installBtn" type="button">Install Translator</button>
     </div>
   </section>
 </div>
@@ -309,9 +331,9 @@
       <div class="live-empty" id="liveEmpty">Put the device near whoever is speaking. Each phrase appears here with its translation a moment after it is said. Tap a line to hear its translation.</div>
     </div>
     <div class="live-now">
-      <div class="live-now-dst" id="liveNowDst"></div>
+      <div class="live-now-dst" id="liveNowDst" dir="auto"></div>
       <div class="live-now-guess hidden" id="liveNowGuess"><span class="guess-chip">Guess</span><span id="liveGuessText"></span></div>
-      <div class="live-now-src" id="liveNowSrc">Waiting for speech…</div>
+      <div class="live-now-src" id="liveNowSrc" dir="auto">Waiting for speech…</div>
     </div>
     <div class="live-replies hidden" id="liveReplies">
       <div class="live-replies-head">You could say <small>(tap to speak it aloud)</small></div>
@@ -321,7 +343,9 @@
       <button class="v-btn secondary" id="livePause" type="button">Pause</button>
       <button class="v-btn secondary" id="liveTwoWayBtn" type="button">Two-way: On</button>
       <button class="v-btn secondary" id="liveSwap" type="button">Swap languages</button>
+      <button class="v-btn secondary hidden" id="liveSourceBtn" type="button">Sound: Mic</button>
       <button class="v-btn done" id="liveRepliesBtn" type="button">Suggest reply</button>
+      <button class="v-btn done" id="liveSummaryBtn" type="button">Summary</button>
       <button class="v-btn secondary" id="livePredict" type="button">Predict: Off</button>
       <button class="v-btn secondary" id="livePlanBtn" type="button">Gemini: Saver</button>
       <button class="v-btn cancel" id="liveCopy" type="button">Copy all</button>
@@ -329,6 +353,28 @@
     </div>
   </div>
 </div>
+
+<!-- Meeting summary -->
+<div class="modal-backdrop hidden" id="summaryModal">
+  <div class="modal-sheet summary-sheet">
+    <div class="modal-head">
+      <h3>Meeting summary</h3>
+      <button class="icon-btn" id="closeSummary" aria-label="Close" type="button">
+        <svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+    <div class="summary-langs" id="summaryLangs"></div>
+    <div class="summary-body" id="summaryBody"></div>
+    <div class="summary-actions">
+      <button class="v-btn done" id="summaryPdf" type="button" disabled>Save as PDF</button>
+      <button class="v-btn secondary" id="summaryDownload" type="button" disabled>Download .md</button>
+      <button class="v-btn secondary" id="summaryCopy" type="button" disabled>Copy</button>
+    </div>
+  </div>
+</div>
+
+<!-- Filled only while printing a summary -->
+<div id="printArea"></div>
 
 <div class="toast" id="toast"></div>
 

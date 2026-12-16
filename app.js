@@ -3,17 +3,34 @@
 // enter a key.
 const MAX_AUDIO_BYTES = 3 * 1024 * 1024;
 
+// local: code for Chrome's on-device translator. script: writing system, used to
+// tell two languages apart without asking Gemini.
 const LANGUAGES = [
-  { flag: "🇺🇸", name: "English", code: "en", speech: "en-US" },
-  { flag: "🇹🇼", name: "中文 (繁體)", code: "zh-TW", speech: "zh-TW" },
-  { flag: "🇯🇵", name: "日本語", code: "ja", speech: "ja-JP" },
-  { flag: "🇰🇷", name: "한국어", code: "ko", speech: "ko-KR" },
-  { flag: "🇪🇸", name: "Español", code: "es", speech: "es-ES" },
-  { flag: "🇫🇷", name: "Français", code: "fr", speech: "fr-FR" },
-  { flag: "🇩🇪", name: "Deutsch", code: "de", speech: "de-DE" },
-  { flag: "🇻🇳", name: "Tiếng Việt", code: "vi", speech: "vi-VN" },
-  { flag: "🇹🇭", name: "ไทย", code: "th", speech: "th-TH" }
+  { flag: "🇺🇸", name: "English", code: "en", speech: "en-US", local: "en", script: "latin" },
+  { flag: "🇹🇼", name: "中文 (繁體)", code: "zh-TW", speech: "zh-TW", local: "zh-Hant", script: "han" },
+  { flag: "🇨🇳", name: "中文 (简体)", code: "zh-CN", speech: "zh-CN", local: "zh", script: "han" },
+  { flag: "🇯🇵", name: "日本語", code: "ja", speech: "ja-JP", local: "ja", script: "kana" },
+  { flag: "🇰🇷", name: "한국어", code: "ko", speech: "ko-KR", local: "ko", script: "hangul" },
+  { flag: "🇮🇩", name: "Bahasa Indonesia", code: "id", speech: "id-ID", local: "id", script: "latin" },
+  { flag: "🇲🇾", name: "Bahasa Melayu", code: "ms", speech: "ms-MY", local: "ms", script: "latin" },
+  { flag: "🇹🇭", name: "ไทย", code: "th", speech: "th-TH", local: "th", script: "thai" },
+  { flag: "🇻🇳", name: "Tiếng Việt", code: "vi", speech: "vi-VN", local: "vi", script: "latin" },
+  { flag: "🇵🇭", name: "Filipino", code: "fil", speech: "fil-PH", local: "tl", script: "latin" },
+  { flag: "🇮🇳", name: "हिन्दी", code: "hi", speech: "hi-IN", local: "hi", script: "devanagari" },
+  { flag: "🇸🇦", name: "العربية", code: "ar", speech: "ar-SA", local: "ar", script: "arabic" },
+  { flag: "🇪🇸", name: "Español", code: "es", speech: "es-ES", local: "es", script: "latin" },
+  { flag: "🇧🇷", name: "Português", code: "pt", speech: "pt-BR", local: "pt", script: "latin" },
+  { flag: "🇫🇷", name: "Français", code: "fr", speech: "fr-FR", local: "fr", script: "latin" },
+  { flag: "🇩🇪", name: "Deutsch", code: "de", speech: "de-DE", local: "de", script: "latin" },
+  { flag: "🇮🇹", name: "Italiano", code: "it", speech: "it-IT", local: "it", script: "latin" },
+  { flag: "🇳🇱", name: "Nederlands", code: "nl", speech: "nl-NL", local: "nl", script: "latin" },
+  { flag: "🇷🇺", name: "Русский", code: "ru", speech: "ru-RU", local: "ru", script: "cyrillic" },
+  { flag: "🇹🇷", name: "Türkçe", code: "tr", speech: "tr-TR", local: "tr", script: "latin" }
 ];
+
+// "Detect language": only ever the left-hand (source) choice.
+const AUTO = { flag: "🌐", name: "Detect language", code: "auto", speech: "", local: "", script: "", auto: true };
+const byCode = (code) => LANGUAGES.find((l) => l.code === code) || null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -23,7 +40,7 @@ async function callTranslateApi(payload) {
     response = await fetch("/api/translate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(glossary ? { ...payload, glossary } : payload)
     });
   } catch {
     throw new Error("Could not reach the translation server. Check your connection.");
@@ -48,8 +65,20 @@ async function callTranslateApi(payload) {
 let src = JSON.parse(localStorage.getItem("tr_src")) || LANGUAGES[0];
 let dst = JSON.parse(localStorage.getItem("tr_dst")) || LANGUAGES[1];
 // Saved choices keep only their language code: flags and names always come from the list above.
-src = LANGUAGES.find((l) => l.code === (src && src.code)) || LANGUAGES[0];
-dst = LANGUAGES.find((l) => l.code === (dst && dst.code)) || LANGUAGES[1];
+src = src && src.code === "auto" ? AUTO : byCode(src && src.code) || LANGUAGES[0];
+dst = byCode(dst && dst.code) || LANGUAGES[1];
+if (src.code === dst.code) dst = LANGUAGES.find((l) => l.code !== src.code);
+// The last real source language: what "Detect language" falls back to.
+let lastSrc = byCode(localStorage.getItem("tr_last_src")) || (src.auto ? LANGUAGES[0] : src);
+let detectedLang = null; // what "Detect language" found in the latest text
+// Terms that must always be translated a set way, one per line.
+let glossary = (localStorage.getItem("tr_glossary") || "").slice(0, 1500);
+
+function concreteSrc() {
+  if (!src.auto) return src;
+  if (lastSrc.code !== dst.code) return lastSrc;
+  return LANGUAGES.find((l) => l.code !== dst.code);
+}
 let history = JSON.parse(localStorage.getItem("tr_history")) || [
   { s: "Hello, how are you?", d: "你好，你好嗎？", srcCode: "en", dstCode: "zh-TW", t: "10:20 AM" },
   { s: "Thank you for waiting while I finished my thought.", d: "謝謝你在我說完想法的過程中耐心等候。", srcCode: "en", dstCode: "zh-TW", t: "Yesterday" }
@@ -80,7 +109,7 @@ let liveQuickEnds = 0;
 let finishingVoice = false;
 let voiceBaseText = "";             // what was in the box before this recording
 // Some browsers know a language under a second code. Tried when the first is refused.
-const SPEECH_ALT = { "zh-TW": "cmn-Hant-TW" };
+const SPEECH_ALT = { "zh-TW": "cmn-Hant-TW", "zh-CN": "cmn-Hans-CN" };
 
 // MediaRecorder (Gemini Multimodal Audio Recording)
 let mediaRecorder = null;
@@ -88,8 +117,10 @@ let mediaStream = null;
 let audioChunks = [];
 
 function saveState() {
-  localStorage.setItem("tr_src", JSON.stringify(src));
-  localStorage.setItem("tr_dst", JSON.stringify(dst));
+  if (!src.auto) lastSrc = src;
+  localStorage.setItem("tr_last_src", lastSrc.code);
+  localStorage.setItem("tr_src", JSON.stringify({ code: src.code }));
+  localStorage.setItem("tr_dst", JSON.stringify({ code: dst.code }));
   localStorage.setItem("tr_history", JSON.stringify(history));
   localStorage.setItem("tr_favorites", JSON.stringify(favorites));
   localStorage.setItem("tr_voice_mode", voiceMode);
@@ -123,13 +154,16 @@ async function translateWithGemini(text, fromLang, toLang) {
     text,
     from: fromLang.code,
     to: toLang.code,
+    alt: fromLang.auto ? concreteSrc().code : undefined,
     tone,
     auto: true
   });
   return {
     translation: data.translation || "",
     note: data.note || "",
-    language: data.language || ""
+    language: data.language || "",
+    languageName: data.languageName || "",
+    target: data.target || ""
   };
 }
 
@@ -152,6 +186,7 @@ async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang, live, au
     mimeType: audioBlob.type || "audio/webm",
     from: fromLang.code,
     to: toLang.code,
+    alt: fromLang.auto ? concreteSrc().code : undefined,
     tone,
     live: Boolean(live),
     auto: Boolean(auto)
@@ -166,8 +201,8 @@ function render() {
   $("dstName").textContent = dst.name;
   $("r1Flag").textContent = dst.flag;
   $("r1Name").textContent = dst.name;
-  $("r2Flag").textContent = src.flag;
-  $("r2Name").textContent = src.name;
+  $("r2Flag").textContent = src.auto && detectedLang ? detectedLang.flag : src.flag;
+  $("r2Name").textContent = src.auto && detectedLang ? `${detectedLang.name} · detected` : src.name;
 
   $("voiceModePill").textContent = voiceMode === "live" ? "Live Mic" : "AI Audio";
   $("profileVoiceMode").value = voiceMode;
@@ -280,22 +315,88 @@ function flipLanguagesIfNeeded(detectedCode) {
   return false;
 }
 
-// Without Gemini, tell the two languages apart by their writing system
-// (works when one of them is Chinese, Japanese, Korean or Thai and the other is not).
-function guessLanguageByScript(text) {
-  const dense = (lang) => ["zh-TW", "ja", "ko", "th"].includes(lang.code);
-  if (dense(src) === dense(dst)) return "";
+// "Detect language" result: remember what was found, and if the text was in the
+// right-hand language (so it was translated the other way), settle on that pair.
+function applyDetected(res) {
+  const found = byCode(res.language);
+  if (res.target && res.target !== dst.code && byCode(res.target)) {
+    src = dst;
+    dst = byCode(res.target);
+    detectedLang = null;
+    saveState();
+    render();
+    return;
+  }
+  detectedLang = found || {
+    flag: "🌐",
+    name: res.languageName || "Another language",
+    code: res.language || "",
+    speech: res.language || ""
+  };
+  if (found && found.code !== dst.code) {
+    lastSrc = found;
+    localStorage.setItem("tr_last_src", lastSrc.code);
+  }
+  render();
+}
+
+const SCRIPT_RANGES = {
+  kana: /[\u3040-\u30ff]/g,
+  han: /[\u3400-\u9fff]/g,
+  hangul: /[\uac00-\ud7af]/g,
+  thai: /[\u0e00-\u0e7f]/g,
+  cyrillic: /[\u0400-\u04ff]/g,
+  arabic: /[\u0600-\u06ff]/g,
+  devanagari: /[\u0900-\u097f]/g
+};
+
+// Which writing system a piece of text is mostly in.
+function scriptOfText(text) {
   const letters = String(text).replace(/[\s\d\p{P}\p{S}]/gu, "");
   if (!letters) return "";
-  const nonLatin = (letters.match(/[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g) || []).length;
-  const isDense = nonLatin / letters.length >= 0.3;
-  return (isDense ? [src, dst].find(dense) : [src, dst].find((l) => !dense(l))).code;
+  const share = (name) => (letters.match(SCRIPT_RANGES[name]) || []).length / letters.length;
+  if (share("kana") >= 0.08) return "kana"; // Japanese mixes kana with Chinese characters
+  const best = Object.keys(SCRIPT_RANGES).map((name) => [name, share(name)]).sort((a, b) => b[1] - a[1])[0];
+  return best[1] >= 0.3 ? best[0] : "latin";
+}
+
+// Without Gemini, tell the two chosen languages apart by their writing system
+// (works whenever the two are written differently, such as English and Chinese).
+function guessLanguageByScript(text) {
+  if (src.auto || src.script === dst.script) return "";
+  const script = scriptOfText(text);
+  if (!script) return "";
+  const match = [src, dst].find((l) => l.script === script) ||
+    (script === "han" ? [src, dst].find((l) => l.script === "kana") : null);
+  return match ? match.code : "";
+}
+
+// Without Gemini, work out the language of a text for "Detect language".
+async function detectOnDevice(text) {
+  try {
+    if ("LanguageDetector" in self) {
+      const detector = await self.LanguageDetector.create();
+      const results = await detector.detect(text);
+      const top = results && results[0] && results[0].detectedLanguage;
+      if (top) {
+        const found = LANGUAGES.find((l) => l.local === top || l.code === top) ||
+          LANGUAGES.find((l) => l.code.split("-")[0] === top.split("-")[0]);
+        if (found) return found;
+      }
+    }
+  } catch {
+    /* fall through to the writing-system guess */
+  }
+  const script = scriptOfText(text);
+  const byScript = LANGUAGES.filter((l) => l.script === script);
+  if (script === "han") return byScript.find((l) => l.code !== dst.code) || byScript[0];
+  return byScript.length === 1 ? byScript[0] : null;
 }
 
 // Translate with the browser's own translator (Chrome on a computer). It runs on
 // the device: no API key, no request limit. Returns null when it is not available.
 async function translateOnDevice(text, fromLang, toLang) {
-  if (!("Translator" in self)) return null;
+  if (!("Translator" in self) || !fromLang.local || !toLang.local) return null;
   const options = {
     sourceLanguage: LIVE_LOCAL_CODES[fromLang.code],
     targetLanguage: LIVE_LOCAL_CODES[toLang.code]
@@ -333,7 +434,16 @@ async function runTranslation() {
     let res = null;
     if (engine === "device") {
       flipLanguagesIfNeeded(guessLanguageByScript(text));
-      const local = await translateOnDevice(text, src, dst);
+      let fromLang = src;
+      if (src.auto) {
+        const found = await detectOnDevice(text);
+        if (!found) {
+          throw new Error("Couldn't tell which language this is without Gemini. Pick the language on the left, or switch the engine to Gemini in Settings.");
+        }
+        applyDetected({ language: found.code, target: found.code === dst.code ? concreteSrc().code : dst.code });
+        fromLang = src.auto ? found : src;
+      }
+      const local = await translateOnDevice(text, fromLang, dst);
       if (local === null) {
         throw new Error("On-device translation isn't available in this browser for these languages (it needs Chrome on a computer). Switch the engine to Gemini in Settings.");
       }
@@ -341,11 +451,23 @@ async function runTranslation() {
     } else {
       try {
         res = await translateWithGemini(text, src, dst);
-        flipLanguagesIfNeeded(res.language);
+        if (src.auto) applyDetected(res);
+        else flipLanguagesIfNeeded(res.language);
       } catch (geminiError) {
         // Gemini's allowance is used up: translate on the device instead of failing.
-        if (geminiError && geminiError.status === 429) flipLanguagesIfNeeded(guessLanguageByScript(text));
-        const local = geminiError && geminiError.status === 429 ? await translateOnDevice(text, src, dst) : null;
+        let fromLang = src;
+        if (geminiError && geminiError.status === 429) {
+          flipLanguagesIfNeeded(guessLanguageByScript(text));
+          fromLang = src;
+          if (src.auto) {
+            const found = await detectOnDevice(text);
+            if (found) {
+              applyDetected({ language: found.code, target: found.code === dst.code ? concreteSrc().code : dst.code });
+              fromLang = src.auto ? found : src;
+            }
+          }
+        }
+        const local = geminiError && geminiError.status === 429 && !fromLang.auto ? await translateOnDevice(text, fromLang, dst) : null;
         if (local === null) throw geminiError;
         res = { translation: local, note: "Gemini's limit is reached, so this was translated on your device." };
       }
@@ -407,10 +529,12 @@ async function startVoiceRecording() {
   $("voicePanel").classList.remove("paused");
   $("voicePauseBtn").textContent = "Pause";
 
-  if (voiceMode === "live" && SpeechRecognition) {
+  if (voiceMode === "live" && SpeechRecognition && !src.auto) {
     startContinuousSpeechRecognition();
   } else {
-    if (voiceMode === "live" && !SpeechRecognition) {
+    if (voiceMode === "live" && src.auto) {
+      toast("Detect language listens with AI Audio");
+    } else if (voiceMode === "live" && !SpeechRecognition) {
       toast("Live Speech API unavailable — using AI Audio Recorder");
     }
     await startGeminiAudioRecorder();
@@ -739,7 +863,8 @@ async function finishVoiceRecording() {
 
     try {
       const res = await transcribeAndTranslateAudio(audioBlob, src, dst, false, true);
-      flipLanguagesIfNeeded(res.language);
+      if (src.auto) applyDetected(res);
+      else flipLanguagesIfNeeded(res.language);
       $("input").value = res.transcript || "";
       updateClearButton();
       $("r1Text").textContent = res.translation || "";
@@ -774,24 +899,26 @@ function openLanguageModal(target) {
   $("langModalTitle").textContent = target === "src" ? "Translate From" : "Translate To";
   const current = target === "src" ? src : dst;
 
-  $("langList").innerHTML = LANGUAGES.map((l) => `
+  const choices = target === "src" ? [AUTO, ...LANGUAGES] : LANGUAGES;
+  $("langList").innerHTML = choices.map((l) => `
     <button class="lang-option ${l.code === current.code ? "selected" : ""}" data-code="${l.code}" type="button">
       <span style="font-size:22px">${l.flag}</span>
-      <span>${l.name}</span>
+      <span>${escapeHtml(l.name)}</span>
     </button>
   `).join("");
 
   document.querySelectorAll(".lang-option").forEach((btn) => {
     btn.onclick = () => {
-      const chosen = LANGUAGES.find((l) => l.code === btn.dataset.code);
+      const chosen = btn.dataset.code === "auto" ? AUTO : byCode(btn.dataset.code);
       if (chosen) {
         if (pickingTarget === "src") {
-          if (chosen.code === dst.code) dst = src;
+          if (chosen.code === dst.code) dst = concreteSrc();
           src = chosen;
         } else {
           if (chosen.code === src.code) src = dst;
           dst = chosen;
         }
+        detectedLang = null;
         saveState();
         render();
       }
@@ -834,7 +961,10 @@ $("clearInput").onclick = () => {
 $("focusKeyboard").onclick = () => $("input").focus();
 
 $("swap").onclick = () => {
-  [src, dst] = [dst, src];
+  // With "Detect language" on the left, swap with what was detected (or the last language used).
+  const left = src.auto ? byCode(detectedLang && detectedLang.code) || concreteSrc() : src;
+  [src, dst] = [dst, left.code === dst.code ? concreteSrc() : left];
+  detectedLang = null;
   $("swap").classList.toggle("spin");
   const prevDstText = !$("r1Text").classList.contains("placeholder") ? $("r1Text").textContent : "";
   if (prevDstText) {
@@ -888,7 +1018,7 @@ document.querySelectorAll(".speak").forEach((btn) => {
 
     speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(textEl.textContent);
-    u.lang = (isDst ? dst : src).speech;
+    u.lang = (isDst ? dst : src.auto ? detectedLang || concreteSrc() : src).speech;
     speechSynthesis.speak(u);
   };
 });
@@ -948,6 +1078,15 @@ $("toneSelect").onchange = (e) => {
   render();
 };
 
+$("glossaryInput").value = glossary;
+$("glossaryInput").addEventListener("input", () => {
+  glossary = $("glossaryInput").value.slice(0, 1500);
+  localStorage.setItem("tr_glossary", glossary);
+  const lines = glossary.split("\n").filter((line) => line.trim()).length;
+  $("glossaryCount").textContent = lines ? `${lines} ${lines === 1 ? "term" : "terms"} saved` : "";
+});
+$("glossaryInput").dispatchEvent(new Event("input"));
+
 $("autoTranslateVoice").onchange = (e) => {
   autoTranslateVoice = e.target.checked;
   saveState();
@@ -978,7 +1117,7 @@ const LIVE_PROVISIONAL_MIN = 25;    // without on-device translation: translate 
 const LIVE_PROVISIONAL_GAP = 2000;
 // Chrome's built-in translator runs on the device: instant, free and with no limit.
 // It gives the immediate draft; Gemini then polishes each finished phrase.
-const LIVE_LOCAL_CODES = { en: "en", "zh-TW": "zh-Hant", ja: "ja", ko: "ko", es: "es", fr: "fr", de: "de", vi: "vi", th: "th" };
+const LIVE_LOCAL_CODES = Object.fromEntries(LANGUAGES.map((l) => [l.code, l.local]));
 
 let liveOn = false;
 let livePaused = false;
@@ -1066,6 +1205,19 @@ let liveLevelsOk = false;           // loudness readings are live (the audio con
 const LIVE_MIN_VOICE_TICKS = 4;     // a clip needs about 0.4 s of voice before it is worth sending
 
 // A sound counts as voice when it is clearly above the room's background noise.
+// Where the sound comes from: the microphone, the audio of a call or a tab that
+// the user shares, or both mixed together.
+const CAN_SHARE_AUDIO = Boolean(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+let liveSource = "mic";             // "mic" | "call" | "both"
+let liveCallStream = null;          // shared tab or system audio; kept while the engine restarts
+let liveMicStream = null;
+let liveTaps = [];                  // loudness readers, one per sound source
+let liveLoudTap = null;             // the source that is loudest right now
+
+// Speakers: voices are told apart by their pitch, which works when they differ clearly.
+let liveSpeakers = [];
+let liveSpeakerSeq = 0;
+
 function liveVoiceLevel() {
   return Math.max(LIVE_SILENCE_LEVEL, liveNoise * 3);
 }
@@ -1135,7 +1287,211 @@ function updatePlanButton() {
 }
 
 function wantsClipEngine() {
-  return twoWayActive() || !(SpeechRecognition && !liveSpeechBroken);
+  // The browser's own recogniser only hears the microphone.
+  return twoWayActive() || liveSource !== "mic" || !(SpeechRecognition && !liveSpeechBroken);
+}
+
+function updateSourceButton() {
+  const btn = $("liveSourceBtn");
+  btn.classList.toggle("hidden", !CAN_SHARE_AUDIO);
+  btn.textContent =
+    liveSource === "call" ? "Sound: Call audio" : liveSource === "both" ? "Sound: Mic + call" : "Sound: Mic";
+}
+
+function endCallShare() {
+  if (!liveCallStream) return;
+  liveCallStream.getTracks().forEach((t) => t.stop());
+  liveCallStream = null;
+}
+
+// Mic -> Call audio -> Mic + call -> Mic
+async function cycleSource() {
+  const next = liveSource === "mic" ? "call" : liveSource === "call" ? "both" : "mic";
+  if (next !== "mic" && livePlanKey === "off") {
+    toast("Call audio needs Gemini. Switch Gemini on first.");
+    return;
+  }
+  if (next !== "mic" && !liveCallStream) {
+    let shared;
+    try {
+      shared = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: 1 }, // browsers insist on video; only the sound is used
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      });
+    } catch {
+      toast("Sharing was cancelled");
+      return;
+    }
+    if (!shared.getAudioTracks().length) {
+      shared.getTracks().forEach((t) => t.stop());
+      setLiveHint(
+        "No sound was shared. Tap Sound again, choose the Chrome tab with your call or video, and switch on \u201cAlso share tab audio\u201d.",
+        false,
+        "share-help"
+      );
+      return;
+    }
+    liveCallStream = shared;
+    shared.getAudioTracks()[0].addEventListener("ended", () => {
+      // the user pressed the browser's "Stop sharing"
+      if (liveCallStream !== shared) return;
+      liveCallStream = null;
+      shared.getTracks().forEach((t) => t.stop());
+      if (liveSource !== "mic") {
+        liveSource = "mic";
+        updateSourceButton();
+        toast("Sharing ended. Listening to the microphone again.");
+        restartLiveEngine();
+      }
+    });
+    if (liveHintAction === "share-help") setLiveHint("");
+  }
+  liveSource = next;
+  if (next === "mic") endCallShare();
+  updateSourceButton();
+  toast(
+    next === "call"
+      ? "Translating the shared sound"
+      : next === "both"
+        ? "Translating the shared sound and your microphone"
+        : "Translating the microphone"
+  );
+  restartLiveEngine();
+}
+
+// ---- Speakers ----------------------------------------------------------
+
+// Pitch of a short piece of sound, in Hz, or 0 when it is not a clear voice.
+function estimatePitch(samples, sampleRate) {
+  const step = Math.max(1, Math.round(sampleRate / 12000));
+  const n = Math.floor(samples.length / step);
+  if (n < 200) return 0;
+  const x = new Float32Array(n);
+  let mean = 0;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (let k = 0; k < step; k++) sum += samples[i * step + k];
+    x[i] = sum / step;
+    mean += x[i];
+  }
+  mean /= n;
+  for (let i = 0; i < n; i++) x[i] -= mean;
+  const rate = sampleRate / step;
+  const minLag = Math.max(2, Math.floor(rate / 350));
+  const maxLag = Math.min(n - 64, Math.ceil(rate / 75));
+  const scores = [];
+  let best = 0;
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let ab = 0;
+    let aa = 0;
+    let bb = 0;
+    for (let i = 0; i + lag < n; i++) {
+      ab += x[i] * x[i + lag];
+      aa += x[i] * x[i];
+      bb += x[i + lag] * x[i + lag];
+    }
+    const score = aa && bb ? ab / Math.sqrt(aa * bb) : 0;
+    scores.push(score);
+    if (score > best) best = score;
+  }
+  if (best < 0.6) return 0;
+  // the shortest period that fits nearly as well: avoids answering an octave low
+  for (let k = 1; k < scores.length - 1; k++) {
+    if (scores[k] >= best * 0.93 && scores[k] >= scores[k - 1] && scores[k] >= scores[k + 1]) {
+      return rate / (minLag + k);
+    }
+  }
+  return 0;
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+function youSpeaker() {
+  let you = liveSpeakers.find((sp) => sp.you);
+  if (!you) {
+    you = { id: ++liveSpeakerSeq, name: "You", you: true, pitch: 0, n: 0 };
+    liveSpeakers.push(you);
+  }
+  return you;
+}
+
+function speakerForPitch(hz) {
+  if (!hz) return null;
+  const voices = liveSpeakers.filter((sp) => !sp.you);
+  let best = null;
+  let bestGap = Infinity;
+  voices.forEach((sp) => {
+    const gap = Math.abs(Math.log2(hz / sp.pitch));
+    if (gap < bestGap) {
+      best = sp;
+      bestGap = gap;
+    }
+  });
+  // within about three semitones it is the same voice; six voices at most
+  if (best && (bestGap <= 0.26 || voices.length >= 6)) {
+    const weight = Math.min(best.n, 8);
+    best.pitch = 2 ** ((Math.log2(best.pitch) * weight + Math.log2(hz)) / (weight + 1));
+    best.n += 1;
+    return best;
+  }
+  const created = { id: ++liveSpeakerSeq, name: `Speaker ${voices.length + 1}`, you: false, pitch: hz, n: 1 };
+  liveSpeakers.push(created);
+  return created;
+}
+
+function speakersInUse() {
+  return new Set(liveSegments.filter((seg) => seg.speaker).map((seg) => seg.speaker.id)).size;
+}
+
+function refreshSpeakerChips() {
+  // names appear once a second voice has been heard
+  $("liveFeed").classList.toggle("show-speakers", speakersInUse() >= 2);
+  liveSegments.forEach((seg) => {
+    if (!seg.speaker) {
+      seg.whoEl.classList.add("hidden");
+      return;
+    }
+    seg.whoEl.classList.remove("hidden");
+    seg.whoEl.textContent = seg.speaker.name;
+    seg.whoEl.dataset.tone = String((liveSpeakers.indexOf(seg.speaker) % 6) + 1);
+  });
+}
+
+function renameSpeaker(speaker, chip) {
+  const input = document.createElement("input");
+  input.className = "live-who-input";
+  input.value = speaker.name;
+  input.maxLength = 24;
+  input.setAttribute("aria-label", "Name for this speaker");
+  chip.replaceWith(input);
+  input.focus();
+  input.select();
+  let closed = false;
+  const close = (save) => {
+    if (closed) return;
+    closed = true;
+    const name = input.value.trim();
+    if (save && name) speaker.name = name;
+    input.replaceWith(chip);
+    refreshSpeakerChips();
+  };
+  input.onclick = (e) => e.stopPropagation();
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") close(true);
+    if (e.key === "Escape") close(false);
+  };
+  input.onblur = () => close(true);
+}
+
+// Who a line belongs to, for the transcript and the summary.
+function segWho(seg) {
+  if (seg.speaker && speakersInUse() >= 2) return seg.speaker.name;
+  return seg.mine ? "Me" : "";
 }
 
 function restartLiveEngine() {
@@ -1152,6 +1508,12 @@ function setPlan(key) {
   try { localStorage.setItem("tr_live_plan", livePlanKey); } catch {}
   updatePlanButton();
   updateTwoWayButton();
+  if (key === "off" && liveSource !== "mic") {
+    liveSource = "mic"; // shared sound can only be heard through Gemini
+    endCallShare();
+    updateSourceButton();
+    toast("Call audio needs Gemini. Listening to the microphone instead.");
+  }
   if (key === "off") {
     // Nothing more goes to Gemini: what the device translated is the translation.
     clearTimeout(liveBackoffTimer);
@@ -1242,7 +1604,13 @@ let liveChunkTimer = null;
 let liveAudioCtx = null;
 let liveLevelTimer = null;
 let liveChunkPeak = 0;
-let liveChunkQueue = 0;
+// Recorded phrases wait here for their turn with Gemini, so recording never
+// stops to wait for a translation and nothing is lost when people talk non-stop.
+const LIVE_MAX_WAITING_CLIPS = 6;
+let liveClipQueue = [];
+let liveClipsInFlight = 0;
+let liveClipTimer = null;
+let liveClipsSkipped = 0;
 
 function setLiveStatus(text, state) {
   $("liveStatusText").textContent = text;
@@ -1254,8 +1622,9 @@ function updateLiveLangs() {
 }
 
 function listeningText() {
-  if (liveEngine === "chunks" && twoWayActive()) return `Listening for ${src.name} or ${dst.name}`;
-  return liveEngine === "chunks" ? `Listening for ${src.name} (AI Audio)` : `Listening for ${src.name}`;
+  const where = liveSource === "call" && liveCallStream ? " in the shared sound" : liveSource === "both" && liveCallStream ? " (mic + shared sound)" : "";
+  if (liveEngine === "chunks" && twoWayActive()) return `Listening for ${src.name} or ${dst.name}${where}`;
+  return liveEngine === "chunks" ? `Listening for ${src.name}${where || " (AI Audio)"}` : `Listening for ${src.name}`;
 }
 
 let liveHintAction = "";
@@ -1299,7 +1668,7 @@ function setLiveBadge(text) {
 // Chinese, Japanese, Korean and Thai pack far more meaning into each character,
 // so the "enough has been said" thresholds are scaled down for them.
 function liveScale(n) {
-  return ["zh-TW", "ja", "ko", "th"].includes(src.code) ? Math.max(2, Math.round(n / 3)) : n;
+  return ["han", "kana", "hangul", "thai"].includes(src.script) ? Math.max(2, Math.round(n / 3)) : n;
 }
 
 // ---- Instant drafts from the browser's own translator ---------------------
@@ -1473,7 +1842,8 @@ function requestReplies(manual) {
   }
   if (!manual && !liveCanSpend(0.7)) return;
 
-  const recent = (twoWayActive() ? liveSegments : liveSegments.filter((seg) => seg.from === src.code)).slice(-4);
+  const said = liveSegments.filter((seg) => !seg.waiting);
+  const recent = (twoWayActive() ? said : said.filter((seg) => seg.from === src.code)).slice(-4);
   if (!recent.length || (!manual && recent[recent.length - 1].mine)) {
     if (manual) toast("Nothing to reply to yet");
     return;
@@ -1583,6 +1953,7 @@ function useReply(say, meaning, spokenLang, btn) {
 
 // Tapping a line in the feed plays its translation, so the other person can hear it.
 function speakSegment(seg) {
+  if (seg.waiting) return;
   const words = seg.dst || seg.draft;
   const lang = byCodeOrNull(seg.to);
   if (words && lang) speakAloud(words, lang, "Speaking the translation…");
@@ -1609,9 +1980,9 @@ function togglePredict() {
   updatePredictButton();
 }
 
-function addLiveSegment(text, knownTranslation, mine) {
-  const clean = String(text || "").trim();
-  if (!clean) return;
+function addLiveSegment(text, knownTranslation, mine, waitingClip) {
+  const clean = waitingClip ? "Listening to this part…" : String(text || "").trim();
+  if (!clean) return null;
 
   const el = document.createElement("div");
   el.className = mine ? "live-seg mine" : "live-seg";
@@ -1621,13 +1992,28 @@ function addLiveSegment(text, knownTranslation, mine) {
   const srcEl = document.createElement("div");
   srcEl.className = "live-seg-src";
   srcEl.textContent = clean;
-  el.append(dstEl, srcEl);
+  dstEl.dir = "auto"; // right-to-left languages such as Arabic line up correctly
+  srcEl.dir = "auto";
+  const whoEl = document.createElement("button");
+  whoEl.type = "button";
+  whoEl.className = "live-seg-who hidden";
+  whoEl.title = "Rename this speaker";
+  el.append(whoEl, dstEl, srcEl);
   $("liveFeed").append(el);
   $("liveEmpty").classList.add("hidden");
 
-  const seg = { id: ++liveSegId, src: clean, dst: "", from: src.code, to: dst.code, el, dstEl, srcEl, mine: Boolean(mine) };
+  const seg = { id: ++liveSegId, src: clean, dst: "", from: src.code, to: dst.code, el, dstEl, srcEl, whoEl, speaker: null, mine: Boolean(mine), waiting: Boolean(waitingClip) };
   liveSegments.push(seg);
   el.onclick = () => speakSegment(seg);
+  whoEl.onclick = (e) => {
+    e.stopPropagation();
+    if (seg.speaker) renameSpeaker(seg.speaker, whoEl);
+  };
+  if (waitingClip) {
+    el.classList.add("waiting");
+    scrollLiveFeed();
+    return seg; // filled in when Gemini answers
+  }
   if (!mine) scheduleReplies();
 
   if (knownTranslation) {
@@ -1657,6 +2043,14 @@ function addLiveSegment(text, knownTranslation, mine) {
     }
   }
   scrollLiveFeed();
+  return seg;
+}
+
+function removeLiveSegment(seg) {
+  seg.el.remove();
+  liveSegments = liveSegments.filter((other) => other !== seg);
+  if (!liveSegments.length) $("liveEmpty").classList.remove("hidden");
+  if (seg.speaker) refreshSpeakerChips();
 }
 
 // Send the waiting phrases to Gemini together: one request for several phrases.
@@ -1902,45 +2296,78 @@ async function startLiveChunks() {
   liveEngine = "chunks";
   liveEngineStartedAt = 0;
   liveLoudest = 0;
-  if (liveHintAction !== "gemini-on") setLiveHint("");
-  setLiveStatus("Starting microphone…", "on");
-  try {
-    liveStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch {
-    livePaused = true;
-    $("livePause").textContent = "Resume";
-    setLiveStatus("Microphone is blocked or unavailable. Allow the mic, then tap Resume.", "warn");
-    return;
+  if (liveHintAction !== "gemini-on" && liveHintAction !== "share-help") setLiveHint("");
+  const useCall = liveSource !== "mic" && Boolean(liveCallStream);
+  const useMic = liveSource !== "call" || !useCall;
+  setLiveStatus(useMic ? "Starting microphone…" : "Starting…", "on");
+  if (useMic) {
+    try {
+      liveMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      livePaused = true;
+      $("livePause").textContent = "Resume";
+      setLiveStatus("Microphone is blocked or unavailable. Allow the mic, then tap Resume.", "warn");
+      return;
+    }
   }
   if (!liveOn || livePaused || liveEngine !== "chunks") {
-    liveStream.getTracks().forEach((t) => t.stop());
-    liveStream = null;
+    if (liveMicStream) liveMicStream.getTracks().forEach((t) => t.stop());
+    liveMicStream = null;
     return;
   }
+  const callAudio = useCall ? new MediaStream(liveCallStream.getAudioTracks()) : null;
+  liveStream = useMic ? liveMicStream : callAudio;
 
-  // Measure loudness so silent clips are not sent.
+  // Measure loudness (so silent clips are not sent) and, with two sources, mix them.
+  liveTaps = [];
+  liveLoudTap = null;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     liveAudioCtx = new AudioCtx();
-    const analyser = liveAudioCtx.createAnalyser();
-    analyser.fftSize = 1024;
-    liveAudioCtx.createMediaStreamSource(liveStream).connect(analyser);
-    const samples = new Float32Array(analyser.fftSize);
-    try { liveAudioCtx.resume(); } catch {}
-    liveLevelsOk = liveAudioCtx.state === "running";
+    const ctx = liveAudioCtx;
+    const tap = (stream, kind) => {
+      const node = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      node.connect(analyser);
+      liveTaps.push({ kind, analyser, samples: new Float32Array(analyser.fftSize), level: 0 });
+      return node;
+    };
+    const micNode = useMic ? tap(liveMicStream, "mic") : null;
+    const callNode = callAudio ? tap(callAudio, "call") : null;
+    try {
+      await Promise.race([ctx.resume(), new Promise((done) => setTimeout(done, 600))]);
+    } catch {}
+    if (ctx !== liveAudioCtx || !liveOn || livePaused || liveEngine !== "chunks") return; // stopped meanwhile
+    if (micNode && callNode && ctx.state === "running") {
+      const mix = ctx.createMediaStreamDestination();
+      micNode.connect(mix);
+      callNode.connect(mix);
+      liveStream = mix.stream;
+    } else if (micNode && callNode) {
+      liveStream = callAudio; // cannot mix right now: the call matters most
+    }
+    liveLevelsOk = ctx.state === "running";
     liveLevelTimer = setInterval(() => {
       // A suspended audio context reads pure silence: never mistake that for a quiet room.
       liveLevelsOk = Boolean(liveAudioCtx) && liveAudioCtx.state === "running";
       if (!liveLevelsOk) return;
-      analyser.getFloatTimeDomainData(samples);
-      let sum = 0;
-      for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
-      const level = Math.sqrt(sum / samples.length);
+      let level = 0;
+      liveTaps.forEach((t) => {
+        t.analyser.getFloatTimeDomainData(t.samples);
+        let sum = 0;
+        for (let i = 0; i < t.samples.length; i++) sum += t.samples[i] * t.samples[i];
+        t.level = Math.sqrt(sum / t.samples.length);
+        if (t.level >= level) {
+          level = t.level;
+          liveLoudTap = t;
+        }
+      });
       liveLevelNow = level;
       if (level < liveVoiceLevel()) liveNoise = liveNoise ? liveNoise * 0.95 + level * 0.05 : level;
       liveChunkPeak = Math.max(liveChunkPeak, level);
       liveLoudest = Math.max(liveLoudest, level);
-      if (level >= LIVE_SILENCE_LEVEL && !$("liveHint").classList.contains("hidden") && $("liveHint").disabled) setLiveHint("");
+      if (level >= LIVE_SILENCE_LEVEL && !$("liveHint").classList.contains("hidden") && $("liveHint").disabled && liveHintAction !== "share-help") setLiveHint("");
     }, 100);
   } catch {
     liveAudioCtx = null; // no loudness check: every clip is sent
@@ -1950,6 +2377,16 @@ async function startLiveChunks() {
   setLiveStatus(listeningText(), "on");
   setLiveNow("Listening… translations arrive every few seconds.", "");
   recordLiveChunk();
+}
+
+// How long one clip should be. Each clip is one Gemini request, so on average a
+// clip must last as long as the plan's gap between requests.
+function clipTiming() {
+  const gap = 60000 / livePlan().perMinute; // Saver 10 s, Balanced 5 s, Fast 1 s
+  return {
+    min: Math.max(800, Math.round(gap * 0.8)),
+    max: Math.min(12000, Math.max(4000, Math.round(gap * 1.4)))
+  };
 }
 
 function recordLiveChunk() {
@@ -1963,6 +2400,9 @@ function recordLiveChunk() {
   liveChunkRecorder = recorder;
   liveChunkPeak = 0;
   let loudTicks = 0; // tenths of a second with voice in this clip
+  let micTicks = 0;
+  let callTicks = 0;
+  const pitches = [];
   const pieces = [];
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) pieces.push(e.data);
@@ -1974,7 +2414,9 @@ function recordLiveChunk() {
     // Only clips that really contain a voice are sent: given silence or a short
     // noise, the model can invent words that nobody said.
     const voiced = !hadLevels || loudTicks >= LIVE_MIN_VOICE_TICKS;
-    if (liveOn && blob.size > 1500 && voiced) sendLiveChunk(blob);
+    if (liveOn && blob.size > 1500 && voiced) {
+      queueLiveClip(blob, { pitch: pitches.length >= 3 ? median(pitches) : 0, mixed: micTicks + callTicks > 0, mic: micTicks > callTicks });
+    }
   };
   recorder.start();
   const startedAt = Date.now();
@@ -1984,14 +2426,16 @@ function recordLiveChunk() {
 
   clearTimeout(liveChunkTimer);
   clearInterval(liveVadTimer);
+  const timing = clipTiming();
   if (!liveAudioCtx || !liveLevelsOk) {
     // No loudness reading: fall back to fixed-length clips.
-    liveChunkTimer = setTimeout(stop, Math.max(LIVE_CHUNK_MS, Math.ceil(60000 / livePlan().perMinute)));
+    liveChunkTimer = setTimeout(stop, Math.max(LIVE_CHUNK_MS, timing.min));
     return;
   }
 
-  // Follow the voice: a clip ends when the speaker pauses, so each request holds
-  // one whole phrase and words are not cut in half.
+  // Follow the voice. A clip ends at a pause, so words are not cut in half; the
+  // longer someone has been talking, the shorter the pause that is enough, and a
+  // clip never runs past its maximum, so non-stop speech still goes out steadily.
   let speechAt = 0;
   let lastLoudAt = 0;
   liveVadTimer = setInterval(() => {
@@ -2003,6 +2447,17 @@ function recordLiveChunk() {
     if (liveLevelNow >= liveVoiceLevel()) {
       loudTicks += 1;
       lastLoudAt = now;
+      const loud = liveLoudTap;
+      if (loud && liveAudioCtx) {
+        if (liveTaps.length > 1) {
+          if (loud.kind === "mic") micTicks += 1;
+          else callTicks += 1;
+        }
+        if (pitches.length < 60) {
+          const hz = estimatePitch(loud.samples, liveAudioCtx.sampleRate);
+          if (hz) pitches.push(hz);
+        }
+      }
       if (!speechAt && loudTicks >= 2) {
         speechAt = now;
         if (!liveInterim) $("liveNowSrc").textContent = "Hearing you…";
@@ -2013,53 +2468,107 @@ function recordLiveChunk() {
       if (clipMs > 8000) stop(); // nobody spoke: drop this clip and keep listening
       return;
     }
-    const canSend = liveCanSpend() && now >= liveBackoffUntil && liveChunkQueue < 2;
-    const paused = now - lastLoudAt >= LIVE_PAUSE_MS && now - speechAt >= 600;
-    if (paused && loudTicks < LIVE_MIN_VOICE_TICKS) {
+    const speechMs = now - speechAt;
+    const quietMs = now - lastLoudAt;
+    if (quietMs >= LIVE_PAUSE_MS && loudTicks < LIVE_MIN_VOICE_TICKS) {
       // a click or a cough, not speech: forget it and keep listening
       if (!liveInterim) $("liveNowSrc").textContent = "Listening…";
       stop();
       return;
     }
-    if ((paused && canSend) || (clipMs >= LIVE_CLIP_MAX_MS && canSend) || clipMs >= 28000) {
-      $("liveNowSrc").textContent = "Translating…";
+    const endOfTurn = quietMs >= 1500; // they stopped talking: send what was said right away
+    const pauseNeeded = speechMs < timing.min ? Infinity : speechMs < timing.min * 1.3 ? LIVE_PAUSE_MS : 250;
+    if (endOfTurn || quietMs >= pauseNeeded || speechMs >= timing.max || clipMs >= 28000) {
       stop();
     }
   }, 100);
 }
 
-async function sendLiveChunk(blob) {
-  if (Date.now() < liveBackoffUntil || liveChunkQueue >= 3 || !liveCanSpend()) return; // too far behind: skip this clip
-  liveChunkQueue += 1;
-  liveSpend();
-  const from = src;
-  const to = dst;
-  const twoWay = twoWayActive();
-  try {
-    const res = await transcribeAndTranslateAudio(blob, from, to, true, twoWay);
-    const transcript = String(res.transcript || "").trim();
-    const translation = String(res.translation || "").trim();
-    if (liveOn && transcript && translation) {
-      // In two-way mode Gemini says which language it heard; the translation is in the other one.
-      const spokeRight = twoWay && res.language === to.code;
-      addLiveSegment(transcript, translation, spokeRight);
-      const seg = liveSegments[liveSegments.length - 1];
-      seg.from = spokeRight ? to.code : from.code;
-      seg.to = spokeRight ? from.code : to.code;
-      if (!spokeRight) scheduleReplies();
-    }
-    if (liveOn && !livePaused && !liveSpeakingReply) {
-      setLiveStatus(listeningText(), "on");
-      if (!liveInterim) $("liveNowSrc").textContent = "Listening…";
-    }
-  } catch (err) {
-    if (err && err.status === 429) {
-      liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
-      setLiveStatus("Translation limit reached. Still listening; translations resume shortly.", "warn");
-    }
-  } finally {
-    liveChunkQueue -= 1;
+function queueLiveClip(blob, voice) {
+  const seg = addLiveSegment("", null, false, true);
+  liveClipQueue.push({ blob, seg, voice: voice || null, from: src, to: dst, twoWay: twoWayActive() });
+  pumpClips();
+}
+
+function pumpClips() {
+  clearTimeout(liveClipTimer);
+  // Hopelessly behind: let the oldest waiting part go so the screen stays current.
+  while (liveClipQueue.length > LIVE_MAX_WAITING_CLIPS) {
+    removeLiveSegment(liveClipQueue.shift().seg);
+    liveClipsSkipped += 1;
   }
+  const now = Date.now();
+  while (liveClipQueue.length && liveClipsInFlight < 2 && now >= liveBackoffUntil && liveCanSpend()) {
+    sendLiveClip(liveClipQueue.shift());
+  }
+  if (!liveClipQueue.length) return;
+
+  const waits = [300];
+  if (now < liveBackoffUntil) waits.push(liveBackoffUntil - now);
+  if (!liveCanSpend() && liveSpent.length) waits.push(liveSpent[0] + 60000 - now);
+  liveClipTimer = setTimeout(pumpClips, Math.max(...waits) + 30);
+  if (liveOn && !livePaused && !liveSpeakingReply && liveClipQueue.length >= 2 && now >= liveBackoffUntil) {
+    setLiveStatus(
+      `Catching up: ${liveClipQueue.length} parts waiting` +
+        (liveCanSpend() ? "" : ` (the ${livePlan().label} plan allows ${livePlan().perMinute} a minute)`),
+      "warn"
+    );
+  }
+}
+
+function sendLiveClip(item) {
+  liveClipsInFlight += 1;
+  liveSpend();
+  transcribeAndTranslateAudio(item.blob, item.from, item.to, true, item.twoWay)
+    .then((res) => {
+      const transcript = String(res.transcript || "").trim();
+      const translation = String(res.translation || "").trim();
+      const seg = item.seg;
+      if (!liveSegments.includes(seg)) return; // the transcript was cleared meanwhile
+      if (!transcript || !translation) {
+        removeLiveSegment(seg); // nothing was actually said in that part
+        return;
+      }
+      // In two-way mode Gemini says which language it heard; the translation is in the other one.
+      const spokeRight = item.twoWay && res.language === item.to.code;
+      seg.waiting = false;
+      seg.src = transcript;
+      seg.srcEl.textContent = transcript;
+      seg.dst = translation;
+      seg.dstEl.textContent = translation;
+      seg.dstEl.classList.remove("pending");
+      seg.mine = spokeRight;
+      seg.el.classList.remove("waiting");
+      seg.el.classList.toggle("mine", spokeRight);
+      seg.from = spokeRight ? item.to.code : item.from.code;
+      seg.to = spokeRight ? item.from.code : item.to.code;
+      if (item.voice) {
+        // with the mic and a call mixed, whoever was louder on the mic side is the user
+        seg.speaker = item.voice.mixed && item.voice.mic ? youSpeaker() : speakerForPitch(item.voice.pitch);
+        refreshSpeakerChips();
+      }
+      $("liveEmpty").classList.add("hidden");
+      if (!spokeRight) scheduleReplies();
+    })
+    .catch((err) => {
+      if (err && err.status === 429) {
+        // Out of quota for the moment: keep the recording and try again shortly.
+        liveBackoffUntil = Date.now() + LIVE_BACKOFF_MS;
+        liveClipQueue.unshift(item);
+        setLiveStatus("Translation limit reached. Still recording; translations resume shortly.", "warn");
+        return;
+      }
+      removeLiveSegment(item.seg);
+    })
+    .finally(() => {
+      liveClipsInFlight -= 1;
+      scrollLiveFeed();
+      if (liveOn && !livePaused && !liveSpeakingReply && Date.now() >= liveBackoffUntil && liveClipQueue.length < 2) {
+        setLiveStatus(listeningText(), "on");
+        if (!liveInterim && !liveClipQueue.length) $("liveNowSrc").textContent = "Listening…";
+      }
+      pumpClips();
+    });
 }
 
 // ---- Shared controls -------------------------------------------------------
@@ -2078,10 +2587,14 @@ function stopLiveEngines() {
     recorder.onstop = null;
     try { recorder.stop(); } catch {}
   }
-  if (liveStream) {
-    liveStream.getTracks().forEach((t) => t.stop());
-    liveStream = null;
+  // The microphone is released; a shared call stays shared until the user ends it.
+  if (liveMicStream) {
+    liveMicStream.getTracks().forEach((t) => t.stop());
+    liveMicStream = null;
   }
+  liveStream = null;
+  liveTaps = [];
+  liveLoudTap = null;
   if (liveAudioCtx) {
     try { liveAudioCtx.close(); } catch {}
     liveAudioCtx = null;
@@ -2117,6 +2630,14 @@ function openLive() {
     toast("Finish the current recording first");
     return;
   }
+  if (src.auto) {
+    // A live conversation needs two set languages.
+    src = concreteSrc();
+    detectedLang = null;
+    saveState();
+    render();
+    toast(`Live mode is using ${src.name} and ${dst.name}`);
+  }
   liveOn = true;
   livePaused = false;
   liveSeconds = 0;
@@ -2126,6 +2647,7 @@ function openLive() {
   updatePredictButton();
   updatePlanButton();
   updateTwoWayButton();
+  updateSourceButton();
   $("liveTopic").value = liveTopic;
   setLiveHint("");
   setLiveNow("Waiting for speech…", "");
@@ -2156,10 +2678,15 @@ function closeLive() {
   clearInterval(liveTimerId);
   clearTimeout(liveBackoffTimer);
   clearTimeout(liveReplyTimer);
+  clearTimeout(liveClipTimer);
+  liveClipQueue.forEach((item) => removeLiveSegment(item.seg));
+  liveClipQueue = [];
   liveReplySeq += 1;
   liveSpeakingReply = false;
   try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch {}
   stopLiveEngines();
+  endCallShare();
+  liveSource = "mic";
   if (liveWakeLock) {
     try { liveWakeLock.release(); } catch {}
     liveWakeLock = null;
@@ -2201,7 +2728,8 @@ function swapLiveLanguages() {
 
 function copyLiveTranscript() {
   const text = liveSegments
-    .map((s) => `${s.mine ? "Me: " : ""}${s.src}\n→ ${s.dst || s.draft || "(not translated)"}`)
+    .filter((s) => !s.waiting)
+    .map((s) => `${segWho(s) ? segWho(s) + ": " : ""}${s.src}\n→ ${s.dst || s.draft || "(not translated)"}`)
     .join("\n\n");
   if (!text) {
     toast("Nothing to copy yet");
@@ -2217,13 +2745,281 @@ function clearLiveTranscript() {
   liveSegments.forEach((s) => s.el.remove());
   liveSegments = [];
   livePending = [];
+  liveClipQueue = [];
+  liveSpeakers = [];
+  liveSpeakerSeq = 0;
+  summaryCache = {};
+  $("liveFeed").classList.remove("show-speakers");
   liveReplySeq += 1;
   $("liveReplyList").textContent = "";
   $("liveReplies").classList.add("hidden");
   $("liveEmpty").classList.remove("hidden");
 }
 
+// ---- Meeting summary --------------------------------------------------------
+
+const SUMMARY_MAX_CHARS = 38000;
+let summaryCache = {};
+let summaryLang = "";
+let summarySeq = 0;
+let summaryData = null;
+
+function summaryLines() {
+  return liveSegments.filter((seg) => !seg.waiting && seg.src);
+}
+
+function summaryTranscript() {
+  const lines = summaryLines().map((seg) => `${segWho(seg) ? segWho(seg) + ": " : ""}${seg.src}`);
+  let size = 0;
+  let from = lines.length;
+  while (from > 0 && size + lines[from - 1].length + 1 <= SUMMARY_MAX_CHARS) {
+    from -= 1;
+    size += lines[from].length + 1;
+  }
+  return { text: lines.slice(from).join("\n"), trimmed: from > 0 };
+}
+
+function openSummary() {
+  if (!summaryLines().length) {
+    toast("Nothing to summarise yet");
+    return;
+  }
+  if (summaryLang !== src.code && summaryLang !== dst.code) summaryLang = dst.code;
+  const holder = $("summaryLangs");
+  holder.textContent = "";
+  [dst, src].forEach((lang) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "summary-lang" + (lang.code === summaryLang ? " on" : "");
+    btn.textContent = `${lang.flag} ${lang.name}`;
+    btn.onclick = () => {
+      summaryLang = lang.code;
+      openSummary();
+    };
+    holder.append(btn);
+  });
+  $("summaryModal").classList.remove("hidden");
+  loadSummary();
+}
+
+function loadSummary() {
+  const lines = summaryLines();
+  const key = `${summaryLang}:${lines.length}:${lines[lines.length - 1].id}`;
+  const body = $("summaryBody");
+  summaryData = null;
+  setSummaryActions(false);
+  if (summaryCache[key]) {
+    showSummary(summaryCache[key]);
+    return;
+  }
+  body.textContent = "";
+  const wait = document.createElement("p");
+  wait.className = "summary-wait";
+  wait.textContent = "Writing the summary…";
+  body.append(wait);
+  const seq = ++summarySeq;
+  const sent = summaryTranscript();
+  callTranslateApi({ mode: "summary", from: src.code, to: dst.code, lang: summaryLang, text: sent.text, topic: liveTopic })
+    .then((data) => {
+      data.trimmed = sent.trimmed;
+      summaryCache[key] = data;
+      if (seq === summarySeq && !$("summaryModal").classList.contains("hidden")) showSummary(data);
+    })
+    .catch((err) => {
+      if (seq !== summarySeq) return;
+      body.textContent = "";
+      const p = document.createElement("p");
+      p.className = "summary-wait";
+      p.textContent =
+        err && err.status === 429
+          ? "Gemini's limit is used up for the moment. Try again in a minute."
+          : (err && err.message) || "The summary could not be written.";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "v-btn secondary";
+      retry.textContent = "Try again";
+      retry.onclick = loadSummary;
+      body.append(p, retry);
+    });
+}
+
+function setSummaryActions(on) {
+  ["summaryPdf", "summaryDownload", "summaryCopy"].forEach((id) => {
+    $(id).disabled = !on;
+  });
+}
+
+// The sections of a summary that have something in them: [heading, lines]
+function summarySections(data) {
+  const h = data.headings || {};
+  const tasks = (data.actionItems || []).map(
+    (item) => item.task + (item.owner ? ` — ${item.owner}` : "") + (item.due ? ` (${item.due})` : "")
+  );
+  return [
+    [h.keyPoints || "Key points", data.keyPoints || []],
+    [h.decisions || "Decisions", data.decisions || []],
+    [h.actionItems || "Action items", tasks],
+    [h.openQuestions || "Open questions", data.openQuestions || []]
+  ].filter((section) => section[1].length);
+}
+
+function buildSummaryInto(holder, data, withTranscript) {
+  holder.textContent = "";
+  const add = (tag, text, cls) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    node.dir = "auto";
+    if (cls) node.className = cls;
+    holder.append(node);
+    return node;
+  };
+  add(withTranscript ? "h1" : "h3", data.title || "Meeting summary");
+  if (withTranscript) add("p", summaryMeta(), "summary-meta");
+  if (data.overview) add("p", data.overview);
+  summarySections(data).forEach(([heading, lines]) => {
+    add(withTranscript ? "h2" : "h4", heading);
+    const ul = document.createElement("ul");
+    lines.forEach((line) => {
+      const li = document.createElement("li");
+      li.textContent = line;
+      li.dir = "auto";
+      ul.append(li);
+    });
+    holder.append(ul);
+  });
+  if (data.trimmed) add("p", "The conversation was long: this summary covers its most recent part.", "summary-meta");
+  if (!withTranscript) return;
+  add("h2", (data.headings && data.headings.transcript) || "Transcript");
+  summaryLines().forEach((seg) => {
+    const who = segWho(seg);
+    const row = document.createElement("div");
+    row.className = "print-line";
+    const original = document.createElement("p");
+    original.dir = "auto";
+    if (who) {
+      const strong = document.createElement("strong");
+      strong.textContent = who + ": ";
+      original.append(strong);
+    }
+    original.append(seg.src);
+    const translated = document.createElement("p");
+    translated.dir = "auto";
+    translated.className = "print-translation";
+    translated.textContent = seg.dst || seg.draft || "";
+    row.append(original, translated);
+    holder.append(row);
+  });
+}
+
+function summaryMeta() {
+  const day = new Date().toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" });
+  return `${day} · ${src.name} ⇄ ${dst.name} · ${formatTimer(liveSeconds)}`;
+}
+
+function showSummary(data) {
+  summaryData = data;
+  buildSummaryInto($("summaryBody"), data, false);
+  setSummaryActions(true);
+}
+
+function summaryMarkdown(data) {
+  const out = [`# ${data.title || "Meeting summary"}`, "", summaryMeta(), ""];
+  if (data.overview) out.push(data.overview, "");
+  summarySections(data).forEach(([heading, lines]) => {
+    out.push(`## ${heading}`, "", ...lines.map((line) => `- ${line}`), "");
+  });
+  out.push(`## ${(data.headings && data.headings.transcript) || "Transcript"}`, "");
+  summaryLines().forEach((seg) => {
+    const who = segWho(seg);
+    out.push(`${who ? `**${who}:** ` : ""}${seg.src}`, `> ${seg.dst || seg.draft || ""}`, "");
+  });
+  return out.join("\n");
+}
+
+function summaryFileName(ext) {
+  const d = new Date();
+  const two = (n) => String(n).padStart(2, "0");
+  return `meeting-summary-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.${ext}`;
+}
+
+$("liveSummaryBtn").onclick = openSummary;
+$("closeSummary").onclick = () => {
+  summarySeq += 1;
+  $("summaryModal").classList.add("hidden");
+};
+$("summaryCopy").onclick = () => {
+  if (!summaryData) return;
+  navigator.clipboard.writeText(summaryMarkdown(summaryData)).then(
+    () => toast("Summary copied"),
+    () => toast("Copy unavailable")
+  );
+};
+$("summaryDownload").onclick = () => {
+  if (!summaryData) return;
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([summaryMarkdown(summaryData)], { type: "text/markdown;charset=utf-8" }));
+  link.download = summaryFileName("md");
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+};
+$("summaryPdf").onclick = () => {
+  if (!summaryData) return;
+  // The browser's print dialog saves it as a PDF ("Save as PDF" as the destination).
+  buildSummaryInto($("printArea"), summaryData, true);
+  const before = document.title;
+  document.title = summaryFileName("pdf").replace(/\.pdf$/, "");
+  window.print();
+  document.title = before;
+};
+
+// ---- Install as an app ------------------------------------------------------
+
+let installEvent = null;
+
+function updateInstallCard() {
+  const installed =
+    (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;
+  const apple = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  $("installBtn").classList.toggle("hidden", installed || !installEvent);
+  $("installHint").textContent = installed
+    ? "Installed: you are using the app."
+    : installEvent
+      ? "Put Translator on your home screen or desktop. It opens in its own window, like any other app."
+      : apple
+        ? "On iPhone or iPad: tap the Share button in Safari, then “Add to Home Screen”."
+        : "In Chrome or Edge, open the browser menu and choose “Install app” or “Add to Home screen”.";
+}
+
+window.addEventListener("beforeinstallprompt", (e) => {
+  e.preventDefault();
+  installEvent = e;
+  updateInstallCard();
+});
+window.addEventListener("appinstalled", () => {
+  installEvent = null;
+  updateInstallCard();
+  toast("Translator is installed");
+});
+$("installBtn").onclick = async () => {
+  if (!installEvent) return;
+  installEvent.prompt();
+  try { await installEvent.userChoice; } catch {}
+  installEvent = null;
+  updateInstallCard();
+};
+updateInstallCard();
+
+// The service worker keeps a copy of the app so it opens without a connection.
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}
+
 $("openLive").onclick = openLive;
+$("liveSourceBtn").onclick = cycleSource;
 $("liveClose").onclick = closeLive;
 $("livePause").onclick = toggleLivePause;
 $("liveSwap").onclick = swapLiveLanguages;
