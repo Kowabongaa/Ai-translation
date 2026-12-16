@@ -297,28 +297,44 @@ module.exports = async function handler(req, res) {
       return send(res, 400, { error: "Unsupported language" });
     }
     const target = STREAM_CODES[body.to] || body.to;
+    // The setup the token is locked to. The transcription switches have been
+    // documented in two places, so both layouts are tried.
+    const translationConfig = { targetLanguageCode: target, echoTargetLanguage: false };
+    const layouts = [
+      {
+        model: `models/${STREAM_MODEL}`,
+        generationConfig: { responseModalities: ["AUDIO"], translationConfig },
+        inputAudioTranscription: {},
+        outputAudioTranscription: {}
+      },
+      {
+        model: `models/${STREAM_MODEL}`,
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          translationConfig
+        }
+      }
+    ];
     let tokenResponse;
     let tokenData = null;
+    let layout = 0;
     try {
-      tokenResponse = await fetch("https://generativelanguage.googleapis.com/v1beta/auth_tokens", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({
-          uses: 1,
-          expireTime: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-          newSessionExpireTime: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
-          liveConnectConstraints: {
-            model: `models/${STREAM_MODEL}`,
-            config: {
-              responseModalities: ["AUDIO"],
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              translationConfig: { targetLanguageCode: target, echoTargetLanguage: false }
-            }
-          }
-        })
-      });
-      tokenData = await tokenResponse.json().catch(() => null);
+      for (layout = 0; layout < layouts.length; layout++) {
+        tokenResponse = await fetch("https://generativelanguage.googleapis.com/v1beta/auth_tokens", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: JSON.stringify({
+            uses: 1,
+            expireTime: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+            newSessionExpireTime: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+            bidiGenerateContentSetup: { setup: layouts[layout] }
+          })
+        });
+        tokenData = await tokenResponse.json().catch(() => null);
+        if (tokenResponse.status !== 400) break;
+      }
     } catch {
       return send(res, 502, { error: "Could not reach Gemini for a streaming session." });
     }
@@ -332,7 +348,7 @@ module.exports = async function handler(req, res) {
         detail: String((tokenData && tokenData.error && tokenData.error.message) || "").slice(0, 300)
       });
     }
-    return send(res, 200, { token: tokenData.name, model: STREAM_MODEL, target });
+    return send(res, 200, { token: tokenData.name, model: STREAM_MODEL, target, setup: layouts[Math.min(layout, layouts.length - 1)] });
   }
 
   const to = LANGUAGES[body.to] ? body.to : null;
