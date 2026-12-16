@@ -82,6 +82,13 @@ function isSameOrigin(req) {
   }
 }
 
+// For silence or noise the model sometimes answers with a timestamp such as
+// "00:00" instead of nothing. Anything without a single letter is not speech.
+function spokenWords(value) {
+  const words = String(value || "").trim();
+  return /\p{L}/u.test(words) ? words : "";
+}
+
 function parseModelJson(text) {
   const cleaned = String(text || "")
     .trim()
@@ -227,7 +234,7 @@ module.exports = async function handler(req, res) {
 
       // Either of the two languages may be spoken: Gemini works out which.
       if (body.auto === true) {
-        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. If there is no clear speech, use empty strings.
+        const autoPrompt = `Listen carefully to the entire audio recording. The speaker is speaking either ${fromLabel} or ${toLabel}, and may pause between thoughts. Work out which of the two it is, transcribe everything they said accurately in that language, then translate it into the other of the two languages with a ${tone} tone. If the recording holds no clear speech (silence, noise, music), use empty strings for "transcript" and "translation": never invent words and never write timestamps.
 Return strictly valid JSON with keys:
 - "language": code of the language spoken: "${from}" or "${to}"
 - "transcript": full accurate transcription of the spoken audio
@@ -239,10 +246,11 @@ Return strictly valid JSON with keys:
           { live: body.live === true }
         );
         const heardAuto = parseModelJson(autoRaw);
+        const autoTranscript = spokenWords(heardAuto.transcript);
         return send(res, 200, {
           language: heardAuto.language === to ? to : from,
-          transcript: String(heardAuto.transcript || ""),
-          translation: String(heardAuto.translation || ""),
+          transcript: autoTranscript,
+          translation: autoTranscript ? spokenWords(heardAuto.translation) : "",
           note: ""
         });
       }
@@ -259,10 +267,11 @@ Return strictly valid JSON with keys:
         { live: body.live === true }
       );
       const parsed = parseModelJson(raw);
+      const plainTranscript = spokenWords(parsed.transcript);
       return send(res, 200, {
-        transcript: String(parsed.transcript || ""),
-        translation: String(parsed.translation || ""),
-        note: String(parsed.note || "")
+        transcript: plainTranscript,
+        translation: plainTranscript ? spokenWords(parsed.translation) : "",
+        note: plainTranscript ? String(parsed.note || "") : ""
       });
     }
 
