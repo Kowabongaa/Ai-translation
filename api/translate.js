@@ -298,7 +298,11 @@ async function askGemini(apiKey, parts, options) {
   let data;
   for (let n = 0; n < models.length; n++) {
     const model = models[n];
-    const limits = options && (options.timeoutMs || options.maxTokens) ? { timeoutMs: options.timeoutMs && (n === 0 ? options.timeoutMs : options.timeoutMs + 6000), maxTokens: options.maxTokens } : null;
+    // A short job (a sentence, a few lines) should not wait long on one model while
+    // others stand ready: 10 seconds each, and the last in the line gets longer.
+    const shortJob = !parts.some((part) => part && part.inlineData) && parts.reduce((sum, part) => sum + String((part && part.text) || "").length, 0) < 4000;
+    const wait = options && options.timeoutMs ? (n === 0 ? options.timeoutMs : options.timeoutMs + 6000) : shortJob ? (n < models.length - 1 ? 10000 : 22000) : 0;
+    const limits = wait || (options && options.maxTokens) ? { timeoutMs: wait, maxTokens: options && options.maxTokens } : null;
     const startedAt = Date.now();
     // Gemma models take neither a thinking level nor JSON mode: the prompt alone asks for JSON
     const plain = /^gemma/i.test(model);
