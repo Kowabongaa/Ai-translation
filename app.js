@@ -4791,7 +4791,7 @@ function pdfBlocks(items, viewport, util) {
     if (Math.abs(m[1]) > 0.05 || Math.abs(m[2]) > 0.05) return; // rotated text is left as it is
     const size = Math.hypot(m[2], m[3]);
     if (size < 4) return;
-    runs.push({ x: m[4], base: m[5], w: item.width * viewport.scale, size, str: item.str });
+    runs.push({ x: m[4], base: m[5], w: item.width * viewport.scale, size, str: item.str, font: item.fontName });
   });
   runs.sort((a, b) => (Math.abs(a.base - b.base) > Math.min(a.size, b.size) * 0.45 ? a.base - b.base : a.x - b.x));
   // 1. pieces on one line with no wide gap between them
@@ -4828,7 +4828,7 @@ function pdfBlocks(items, viewport, util) {
       home.lastBase = seg.base;
       home.lines += 1;
     } else {
-      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, size: seg.size, text: seg.str.trim(), lines: 1 });
+      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, size: seg.size, text: seg.str.trim(), lines: 1, font: seg.font });
     }
   });
   blocks.forEach((b) => {
@@ -4879,7 +4879,7 @@ function paintBlock(ctx, block, text, roomRight, centred) {
   let size = block.size;
   let lines = [];
   for (let attempt = 0; attempt < 12; attempt++) {
-    ctx.font = `${size}px "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Segoe UI", system-ui, sans-serif`;
+    ctx.font = `${block.italic ? "italic " : ""}${block.bold ? "700 " : ""}${size}px "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Segoe UI", system-ui, sans-serif`;
     lines = wrapForCanvas(ctx, text, room);
     const tall = lines.length * size * 1.22;
     if (lines.length <= block.lines || tall <= block.bottom - block.top + size * 0.3 || size <= block.size * 0.55) break;
@@ -4975,6 +4975,15 @@ async function translatePdfKeepingLayout(file, job) {
     await page.render({ canvasContext: ctx, viewport }).promise;
     const leftEdge = Math.min(...here.map((b) => b.x));
     here.forEach((block) => {
+      // bold and italic come from the name of the font the block starts with
+      try {
+        const face = block.font && page.commonObjs.has(block.font) ? page.commonObjs.get(block.font) : null;
+        const name = (face && face.name) || "";
+        block.bold = /bold|black|heavy|semibold|demi/i.test(name);
+        block.italic = /italic|oblique/i.test(name);
+      } catch {
+        /* the font is not known: plain text */
+      }
       // a single line sitting in the middle of the page, away from the left margin: a centred title
       const centred = block.lines === 1 && Math.abs(block.x + block.w / 2 - canvas.width / 2) < canvas.width * 0.015 && block.x > leftEdge + block.size * 2;
       // how far a one-line block may extend: up to the next block on its right, or the margin
