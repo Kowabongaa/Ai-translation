@@ -242,8 +242,13 @@ async function askGemini(apiKey, parts, options) {
   let data;
   for (let n = 0; n < models.length; n++) {
     const limits = options && (options.timeoutMs || options.maxTokens) ? { timeoutMs: options.timeoutMs && (n === 0 ? options.timeoutMs : options.timeoutMs + 6000), maxTokens: options.maxTokens } : null;
+    const startedAt = Date.now();
     ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson, options && options.thinking, limits));
-    if (options && options.info) options.info.model = models[n];
+    if (options && options.info) {
+      options.info.model = models[n];
+      // which model was tried, what it answered and how long it took (shown only when asked for)
+      (options.info.tries = options.info.tries || []).push({ model: models[n], status: response.status, ms: Date.now() - startedAt });
+    }
 
     // A model that does not take a thinking level rejects the setting:
     // ask again without it rather than failing the translation.
@@ -940,7 +945,8 @@ Return strictly valid JSON with keys:
 Text to translate:
 """${text}"""`;
       // a little reasoning before answering: fewer dropped or shifted details than answering at once
-      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW" });
+      const autoInfo = {};
+      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
@@ -966,7 +972,8 @@ Text to translate:
       return send(res, 200, {
         language: autoParsed.language === to ? to : from,
         translation: String(autoParsed.translation || autoTextRaw),
-        note: String(autoParsed.note || "")
+        note: String(autoParsed.note || ""),
+        ...(body.debug === true ? { debug: autoInfo.tries || [] } : {})
       });
     }
 
