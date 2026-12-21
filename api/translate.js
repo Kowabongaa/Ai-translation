@@ -218,11 +218,26 @@ function spokenWords(value) {
 }
 
 function parseModelJson(text) {
-  const cleaned = String(text || "")
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "");
-  return JSON.parse(cleaned);
+  const raw = String(text || "").trim();
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  try {
+    return JSON.parse(cleaned);
+  } catch {}
+  // A model that thinks aloud (the Gemma models) writes its reasoning first and the
+  // answer last, usually in a fenced block: take the last piece that is valid JSON.
+  const fenced = [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((found) => found[1].trim()).reverse();
+  for (const block of fenced) {
+    try {
+      return JSON.parse(block);
+    } catch {}
+  }
+  const end = raw.lastIndexOf("}");
+  for (let start = raw.lastIndexOf("{", end); start >= 0; start = start > 0 ? raw.lastIndexOf("{", start - 1) : -1) {
+    try {
+      return JSON.parse(raw.slice(start, end + 1));
+    } catch {}
+  }
+  throw new SyntaxError("No JSON in the model's answer");
 }
 
 async function callGemini(apiKey, model, parts, withThinkingLevel, asJson, thinkingLevel, limits) {
@@ -287,7 +302,8 @@ async function askGemini(apiKey, parts, options) {
     const startedAt = Date.now();
     // Gemma models take neither a thinking level nor JSON mode: the prompt alone asks for JSON
     const plain = /^gemma/i.test(model);
-    ({ response, data } = await callGemini(apiKey, model, parts, !plain, plain ? false : asJson, options && options.thinking, limits));
+    const asked = plain && asJson ? [...parts, { text: "\n\nAnswer with the JSON only: no explanation and no reasoning before or after it." }] : parts;
+    ({ response, data } = await callGemini(apiKey, model, asked, !plain, plain ? false : asJson, options && options.thinking, limits));
 
     // A model that does not take a thinking level, or JSON mode, rejects the setting:
     // ask again without it rather than failing the translation.
