@@ -4850,10 +4850,12 @@ function pdfBlocks(items, viewport, util, ruleBetween) {
   items.forEach((item) => {
     if (typeof item.str !== "string" || !item.str.trim()) return;
     const m = util.transform(viewport.transform, item.transform);
-    if (Math.abs(m[1]) > 0.05 || Math.abs(m[2]) > 0.05) return; // rotated text is left as it is
-    const size = Math.hypot(m[2], m[3]);
+    if (Math.abs(m[1]) > Math.abs(m[0]) * 0.05) return; // rotated text is left as it is
+    const size = Math.abs(m[3]);
     if (size < 4) return;
-    runs.push({ x: m[4], base: m[5], w: item.width * viewport.scale, size, str: item.str, font: item.fontName });
+    // a font the PDF leans over to look italic (usual for Chinese fonts, which have no italic) is still upright text
+    const slant = Math.abs(m[2]) > size * 0.08;
+    runs.push({ x: m[4], base: m[5], w: item.width * viewport.scale, size, str: item.str, font: item.fontName, slant });
   });
   runs.sort((a, b) => (Math.abs(a.base - b.base) > Math.min(a.size, b.size) * 0.45 ? a.base - b.base : a.x - b.x));
   // 1. pieces on one line with no wide gap between them
@@ -4909,7 +4911,7 @@ function pdfBlocks(items, viewport, util, ruleBetween) {
       home.lastBase = seg.base;
       home.lines += 1;
     } else {
-      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, lastW: seg.w, maxW: seg.w, size: seg.size, text: seg.str.trim(), lines: 1, font: seg.font });
+      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, lastW: seg.w, maxW: seg.w, size: seg.size, text: seg.str.trim(), lines: 1, font: seg.font, slant: seg.slant });
     }
   });
   blocks.forEach((b) => {
@@ -5316,6 +5318,7 @@ async function translatePdfKeepingLayout(file, job) {
           /* the font is not known: plain text */
         }
       }
+      if (block.slant) block.italic = true;
       // a single line sitting in the middle of the page, away from the left margin: a centred title
       const centred = block.lines === 1 && Math.abs(block.x + block.w / 2 - canvas.width / 2) < canvas.width * 0.015 && block.x > leftEdge + block.size * 0.5;
       // how far a one-line block may extend: up to the next block on its right, or the margin
