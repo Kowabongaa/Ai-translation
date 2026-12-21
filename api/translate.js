@@ -381,7 +381,7 @@ module.exports = async function handler(req, res) {
   // translate into when the text turns out to be in the target language already.
   const anyLanguage =
     body.from === "auto" &&
-    (body.mode === "text" || body.mode === "audio" || body.mode === "image" || body.mode === "document" || body.mode === "lines" || body.mode === undefined);
+    (body.mode === "text" || body.mode === "audio" || body.mode === "image" || body.mode === "document" || body.mode === "lines" || body.mode === "page" || body.mode === undefined);
   const fallbackFrom = LANGUAGES[body.alt] && body.alt !== to ? body.alt : to === "en" ? "zh-TW" : "en";
   const from = anyLanguage ? fallbackFrom : LANGUAGES[body.from] ? body.from : null;
   if (!from || !to || from === to) {
@@ -439,6 +439,57 @@ module.exports = async function handler(req, res) {
 
   try {
     // Image: read the text in a photo or screenshot and translate it.
+    // Page: one page of a PDF as a picture (a scan, or a page whose text cannot be
+    // read back). Gemini says where each piece of text sits and what it means, so
+    // the app can write the translation over the original in the same place.
+    if (body.mode === "page") {
+      const pageImage = typeof body.image === "string" ? body.image : "";
+      const pageType = String(body.mimeType || "").split(";")[0].trim();
+      if (!pageImage) {
+        return send(res, 400, { error: "No image received" });
+      }
+      if (pageImage.length > MAX_IMAGE_BASE64_CHARS) {
+        return send(res, 413, { error: "The page is too large." });
+      }
+      if (!/^image\/(jpeg|png|webp)$/i.test(pageType)) {
+        return send(res, 400, { error: "Unsupported image type" });
+      }
+      // The first page of a file decides the direction; later pages are told it.
+      const pageDirection = body.fixed
+        ? `Translate the text into ${toLabel}.`
+        : `Work out which language most of the text on the page is in. If it is ${toLabel}, translate into ${fromLabel}; otherwise translate into ${toLabel}.`;
+      const pagePrompt = `This image is one page of a document. Find every separate piece of text on it: a title, a heading, a paragraph, one list item, one table cell, a caption, a label, a speech bubble. A paragraph is one piece; list items, table cells and lines that belong to different things are separate pieces.
+${pageDirection} Use ${TONE_GUIDES[tone]}. ${ACCURACY_RULE}
+Translate each piece on its own. Leave out of the list every piece that needs no translation: text already in the language you are translating into, numbers, codes, page numbers, names kept as they are, and romanisation or phonetic spelling (such as pinyin or zhuyin).
+For each remaining piece give:
+- "box_2d": [ymin, xmin, ymax, xmax], the tight box around the whole piece as whole numbers from 0 to 1000, where 0,0 is the top-left corner of the image
+- "translation": the translation of the piece
+- "lines": how many lines the piece takes up on the page
+- "bold": true if it is printed in bold
+Return strictly valid JSON: {"into": "<code of the language you translated into: ${body.fixed ? to : `${to} or ${from}`}>", "blocks": [ ... ]}. If the page has no text to translate, return an empty "blocks" list.${topicLine}`;
+      const pageRaw = await askGemini(apiKey, [{ inlineData: { data: pageImage, mimeType: pageType } }, { text: pagePrompt }], { thinking: "LOW" });
+      let pageSeen = null;
+      try {
+        pageSeen = parseModelJson(pageRaw);
+      } catch {}
+      if (!pageSeen || !Array.isArray(pageSeen.blocks)) {
+        return send(res, 502, { error: "The page could not be read." });
+      }
+      const pageBlocks = pageSeen.blocks
+        .slice(0, 250)
+        .map((b) => {
+          const box = Array.isArray(b && b.box_2d) ? b.box_2d.slice(0, 4).map((v) => Math.max(0, Math.min(1000, Math.round(Number(v))))) : [];
+          return {
+            box,
+            translation: String((b && b.translation) || "").replace(/\s+/g, " ").trim().slice(0, 3000),
+            lines: Math.max(1, Math.min(80, Math.round(Number(b && b.lines)) || 1)),
+            bold: Boolean(b && b.bold)
+          };
+        })
+        .filter((b) => b.box.length === 4 && b.box.every((v) => Number.isFinite(v)) && b.box[2] > b.box[0] && b.box[3] > b.box[1] && b.translation);
+      return send(res, 200, { into: !body.fixed && pageSeen.into === from ? from : to, blocks: pageBlocks });
+    }
+
     if (body.mode === "image") {
       const image = typeof body.image === "string" ? body.image : "";
       const imageType = String(body.mimeType || "").split(";")[0].trim();

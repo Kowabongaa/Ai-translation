@@ -1914,3 +1914,9 @@ html[data-theme="dark"] select option {
   background: var(--card);
   color: var(--ink);
 }
+
+/* choosing pages of a long PDF */
+.page-pick { display: grid; gap: 12px; justify-items: start; padding: 4px 0 8px; }
+.page-pick p { margin: 0; }
+.page-pick-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.page-pick input { font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 10px; padding: 8px 10px; width: 5.5em; opacity: 0.9; }

@@ -4799,7 +4799,8 @@ const PDF_EXTRAS = {
   cMapPacked: true,
   standardFontDataUrl: new URL("./vendor/standard_fonts/", location.href).href
 };
-const PDF_MAX_PAGES = 40;
+const PDF_MAX_PAGES = 40;  // the most pages translated in one go
+const PDF_ASK_PAGES = 12;  // a longer PDF asks which pages to translate
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
 // The pieces of text on a page, grouped into blocks (a paragraph, a heading, a table cell).
@@ -4943,7 +4944,7 @@ function wrapForCanvas(ctx, text, width) {
 
 // Covers a block's original text and writes the translation in its place.
 function paintBlock(ctx, block, text, roomRight, centred) {
-  const pad = Math.max(1, block.size * 0.08);
+  const pad = block.pad || Math.max(1, block.size * 0.08);
   const left = Math.max(0, Math.floor(block.x - pad));
   const top = Math.max(0, Math.floor(block.top - pad));
   const width = Math.ceil(block.w + pad * 2);
@@ -5083,51 +5084,190 @@ function pdfFromPages(pages) {
 
 // Returns false when the PDF has no text to work with (a scan), so the caller can
 // fall back to plain translation.
+// Some PDFs carry text that cannot be read back: their fonts use private codes (common
+// in textbooks printed with zhuyin), so the letters come out as rare or control
+// characters. A scanned page has no text at all. Such pages are read as pictures.
+function textLooksBroken(text) {
+  const letters = text.replace(/[\s\d]/g, "");
+  if (letters.length < 8) return true;
+  const odd = (letters.match(/[\u0000-\u001f\u2500-\u257f\u3400-\u4dbf\ue000-\uf8ff\ufffd]/g) || []).length;
+  return odd / letters.length > 0.03;
+}
+
+// A long PDF: ask which pages to translate. Resolves with [first, last], or null
+// when another file is opened meanwhile.
+function choosePages(total, job) {
+  return new Promise((resolve) => {
+    const body = $("docBody");
+    body.textContent = "";
+    const box = document.createElement("div");
+    box.className = "page-pick";
+    const say = document.createElement("p");
+    say.textContent = `This PDF has ${total} pages. Choose up to ${PDF_MAX_PAGES} pages to translate.`;
+    const row = document.createElement("div");
+    row.className = "page-pick-row";
+    const field = (id, value) => {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.id = id;
+      input.min = "1";
+      input.max = String(total);
+      input.value = String(value);
+      input.inputMode = "numeric";
+      return input;
+    };
+    const from = field("pickFrom", 1);
+    const to = field("pickTo", Math.min(total, 10));
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "v-btn";
+    go.id = "pickGo";
+    go.textContent = "Translate these pages";
+    row.append("Pages ", from, " to ", to);
+    box.append(say, row, go);
+    body.append(box);
+    $("docStatus").textContent = "Choose the pages to translate.";
+    const watch = setInterval(() => {
+      if (job !== docJob) {
+        clearInterval(watch);
+        resolve(null);
+      }
+    }, 400);
+    go.addEventListener("click", () => {
+      let first = Math.max(1, Math.min(total, parseInt(from.value, 10) || 1));
+      let last = Math.max(1, Math.min(total, parseInt(to.value, 10) || first));
+      if (last < first) [first, last] = [last, first];
+      if (last - first + 1 > PDF_MAX_PAGES) {
+        last = first + PDF_MAX_PAGES - 1;
+        from.value = String(first);
+        to.value = String(last);
+        say.textContent = `That was more than ${PDF_MAX_PAGES} pages, so it now ends at page ${last}. Press the button again to start.`;
+        return;
+      }
+      clearInterval(watch);
+      body.textContent = "";
+      resolve([first, last]);
+    });
+  });
+}
+
+// One page sent as a picture: Gemini returns where each piece of text is and its translation.
+async function readPageAsPicture(canvas, turn, fixed, job) {
+  const shrink = Math.min(1, 1600 / Math.max(canvas.width, canvas.height));
+  const small = document.createElement("canvas");
+  small.width = Math.round(canvas.width * shrink);
+  small.height = Math.round(canvas.height * shrink);
+  small.getContext("2d").drawImage(canvas, 0, 0, small.width, small.height);
+  const picture = await new Promise((done) => small.toBlob(done, "image/jpeg", 0.82));
+  small.width = 1;
+  return documentRequest(
+    {
+      mode: "page",
+      image: await blobToBase64(picture),
+      mimeType: "image/jpeg",
+      from: turn.from.auto ? "auto" : turn.from.code,
+      to: turn.to.code,
+      alt: turn.from.auto ? concreteSrc().code : undefined,
+      tone,
+      fixed
+    },
+    job
+  );
+}
+
+// The boxes Gemini found, as blocks the painter understands.
+function blocksFromBoxes(found, canvas) {
+  return found
+    .map((piece) => {
+      const [y0, x0, y1, x1] = piece.box;
+      const top = (y0 / 1000) * canvas.height;
+      const bottom = (y1 / 1000) * canvas.height;
+      const x = (x0 / 1000) * canvas.width;
+      const w = ((x1 - x0) / 1000) * canvas.width;
+      const lines = Math.max(1, piece.lines || 1);
+      const size = Math.max(9, ((bottom - top) / lines) * (lines === 1 ? 0.86 : 0.8));
+      return { x, w, top: top - size * 0.04, bottom, lastBase: bottom - size * 0.24, size, lines, lastW: w, maxW: w, bold: Boolean(piece.bold), italic: false, pad: Math.max(3, size * 0.16), text: "", out: piece.translation };
+    })
+    .filter((block) => block.w > 6 && block.bottom - block.top > 6 && block.out);
+}
+
+// Returns false when the PDF cannot be handled here, so the caller can fall back
+// to plain translation.
 async function translatePdfKeepingLayout(file, job) {
   let pdfjs;
   let doc;
+  let first = 1;
+  let last = 0;
   const layouts = [];
   try {
     pdfjs = await import("./vendor/pdf.min.mjs");
     pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.min.mjs", location.href).href;
     doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), ...PDF_EXTRAS }).promise;
-    if (doc.numPages > PDF_MAX_PAGES) return false;
-    for (let n = 1; n <= doc.numPages; n++) {
+    last = doc.numPages;
+    if (doc.numPages > PDF_ASK_PAGES) {
+      const picked = await choosePages(doc.numPages, job);
+      if (!picked || job !== docJob) return false;
+      [first, last] = picked;
+    }
+    for (let n = first; n <= last; n++) {
+      if (job !== docJob) return false;
+      $("docStatus").textContent = `Reading page ${n}${last > first ? ` (${n - first + 1} of ${last - first + 1})` : ""}…`;
       const page = await doc.getPage(n);
       const viewport = page.getViewport({ scale: PDF_SCALE });
+      const items = (await page.getTextContent()).items;
+      // a page with no readable text is read as a picture later
+      if (textLooksBroken(items.map((item) => item.str || "").join(""))) {
+        layouts.push({ n, page, viewport, blocks: [], picture: true });
+        continue;
+      }
       let probe = null;
       try {
-        const small = viewport;
         const sketch = document.createElement("canvas");
-        sketch.width = Math.ceil(small.width);
-        sketch.height = Math.ceil(small.height);
+        sketch.width = Math.ceil(viewport.width);
+        sketch.height = Math.ceil(viewport.height);
         const pen = sketch.getContext("2d", { willReadFrequently: true });
         pen.fillStyle = "#fff";
         pen.fillRect(0, 0, sketch.width, sketch.height);
-        await page.render({ canvasContext: pen, viewport: small }).promise;
+        await page.render({ canvasContext: pen, viewport }).promise;
         probe = pageProbe(pen.getImageData(0, 0, sketch.width, sketch.height), 1);
         sketch.width = 1;
       } catch {
         /* no picture: lines are grouped by their spacing alone */
       }
-      $("docStatus").textContent = `Reading page ${n} of ${doc.numPages}…`;
-      layouts.push({ page, viewport, blocks: pdfBlocks((await page.getTextContent()).items, viewport, pdfjs.Util, probe) });
+      layouts.push({ n, page, viewport, blocks: pdfBlocks(items, viewport, pdfjs.Util, probe), picture: false });
     }
   } catch {
     return false;
   }
   const blocks = layouts.flatMap((layout) => layout.blocks).filter((b) => !b.keep);
-  if (blocks.length < 1 || blocks.reduce((sum, b) => sum + b.text.length, 0) < 20) return false;
-  const translated = await translateUnits(blocks.map((b) => b.text), job);
-  if (!translated) return false;
-  blocks.forEach((block, n) => {
-    block.out = translated[n] || block.text;
-  });
+  const pictures = layouts.filter((layout) => layout.picture).length;
+  const readable = blocks.reduce((sum, b) => sum + b.text.length, 0) >= 20;
+  if (!readable && (!pictures || geminiUse === "never")) return false;
+  // pages with real text: translated as text, on the device when it can
+  let turn = null;
+  if (readable) {
+    const translated = await translateUnits(blocks.map((b) => b.text), job);
+    if (!translated) return false;
+    blocks.forEach((block, n) => {
+      block.out = translated[n] || block.text;
+    });
+    turn = docTarget && docTarget.code !== dst.code ? { from: dst, to: src } : { from: src, to: dst };
+  }
+  // picture pages take the direction of the text pages, or the first of them decides it
+  let fixed = Boolean(turn);
+  if (!turn) {
+    turn = { from: src, to: dst };
+    docTarget = dst;
+  }
   const pages = [];
-  for (let n = 0; n < layouts.length; n++) {
+  const shown = [];
+  let missed = 0;
+  let lastError = null;
+  for (let k = 0; k < layouts.length; k++) {
     if (job !== docJob) return false;
-    $("docStatus").textContent = `Rebuilding page ${n + 1} of ${layouts.length}…`;
-    const { page, viewport, blocks: here } = layouts[n];
+    const { n, page, viewport, picture } = layouts[k];
+    let here = layouts[k].blocks;
+    $("docStatus").textContent = `Rebuilding page ${n}${layouts.length > 1 ? ` (${k + 1} of ${layouts.length})` : ""}…`;
     const canvas = document.createElement("canvas");
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
@@ -5135,16 +5275,39 @@ async function translatePdfKeepingLayout(file, job) {
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport }).promise;
-    const leftEdge = Math.min(...here.map((b) => b.x));
-    here.filter((b) => !b.keep).forEach((block) => {
-      // bold and italic come from the name of the font the block starts with
+    if (picture && geminiUse !== "never") {
+      $("docStatus").textContent = `Reading page ${n} as a picture${layouts.length > 1 ? ` (${k + 1} of ${layouts.length})` : ""}… each one takes a few seconds.`;
       try {
-        const face = block.font && page.commonObjs.has(block.font) ? page.commonObjs.get(block.font) : null;
-        const name = (face && face.name) || "";
-        block.bold = /bold|black|heavy|semibold|demi/i.test(name);
-        block.italic = /italic|oblique/i.test(name);
-      } catch {
-        /* the font is not known: plain text */
+        const seen = await readPageAsPicture(canvas, turn, fixed, job);
+        if (job !== docJob) return false;
+        if (!fixed) {
+          if (!src.auto && seen.into === turn.from.code) turn = { from: turn.to, to: turn.from };
+          docTarget = turn.to;
+          fixed = true;
+        }
+        here = blocksFromBoxes(seen.blocks || [], canvas);
+      } catch (err) {
+        if (err && (err.blocked || err.status === 401 || err.status === 403)) throw err;
+        missed += 1;
+        lastError = err;
+        here = [];
+      }
+    } else if (picture) {
+      missed += 1;
+    }
+    const todo = here.filter((b) => !b.keep);
+    const leftEdge = Math.min(...here.map((b) => b.x));
+    todo.forEach((block) => {
+      // bold and italic come from the name of the font the block starts with
+      if (block.font) {
+        try {
+          const face = page.commonObjs.has(block.font) ? page.commonObjs.get(block.font) : null;
+          const name = (face && face.name) || "";
+          block.bold = /bold|black|heavy|semibold|demi/i.test(name);
+          block.italic = /italic|oblique/i.test(name);
+        } catch {
+          /* the font is not known: plain text */
+        }
       }
       // a single line sitting in the middle of the page, away from the left margin: a centred title
       const centred = block.lines === 1 && Math.abs(block.x + block.w / 2 - canvas.width / 2) < canvas.width * 0.015 && block.x > leftEdge + block.size * 0.5;
@@ -5157,15 +5320,20 @@ async function translatePdfKeepingLayout(file, job) {
       });
       paintBlock(ctx, block, block.out, limit, centred);
     });
+    shown.push(...todo.map((b) => b.out));
     const jpeg = await new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.88));
     pages.push({ w: viewport.width / PDF_SCALE, h: viewport.height / PDF_SCALE, pxW: canvas.width, pxH: canvas.height, jpeg: new Uint8Array(await jpeg.arrayBuffer()) });
     canvas.width = 1; // free the page before the next one
   }
+  if (!shown.length && lastError) throw lastError;
   docBlob = pdfFromPages(pages);
   docExt = "pdf";
-  docResult = blocks.map((b) => b.out).join("\n\n");
+  docResult = shown.join("\n\n");
   renderMarkdownInto($("docBody"), docResult);
-  $("docStatus").textContent = "The download is a PDF with the original page layout. Its text is drawn into the pages, so it cannot be selected or searched.";
+  $("docStatus").textContent =
+    "The download is a PDF with the original page layout. Its text is drawn into the pages, so it cannot be selected or searched." +
+    (doc.numPages > last - first + 1 ? ` It has pages ${first} to ${last} of ${doc.numPages}.` : "") +
+    (missed ? ` ${missed} page${missed > 1 ? "s" : ""} could not be read and ${missed > 1 ? "were" : "was"} left as ${missed > 1 ? "they are" : "it is"}.` : "");
   return true;
 }
 
@@ -5301,7 +5469,7 @@ async function translateFile(file) {
   try {
     const isPdf = ext === "pdf" || file.type === "application/pdf";
     // A PDF with real text keeps its pages: the same layout, redrawn with the translation.
-    if (isPdf && file.size <= 40 * 1048576) {
+    if (isPdf && file.size <= 120 * 1048576) {
       const laid = await translatePdfKeepingLayout(file, job);
       if (job !== docJob) return;
       if (laid) {
