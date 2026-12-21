@@ -2784,6 +2784,7 @@ let liveStreamNode = null;
 let liveStreamBuf = new Int16Array(STREAM_CHUNK);
 let liveStreamFill = 0;
 let liveStreamFails = 0;
+let liveStreamAvoid = "";         // a streaming model that refused a session: ask for the other one
 let liveStreamSilence = "";
 let livePlayCtx = null;
 let livePlayAt = 0;
@@ -2866,8 +2867,9 @@ function openStreamSession(target, mine, replacing) {
     inBuf: "", outBuf: "", lastAt: 0, heardAt: 0, openedAt: Date.now(), chain: Promise.resolve()
   };
   liveStreams.push(sess);
-  callTranslateApi({ mode: "token", to: target.code })
+  callTranslateApi(liveStreamAvoid ? { mode: "token", to: target.code, avoid: liveStreamAvoid } : { mode: "token", to: target.code })
     .then((grant) => {
+      sess.model = grant.model || "";
       if (sess.closed || !liveOn || liveEngine !== "stream") {
         sess.closed = true;
         dropStream(sess);
@@ -3025,6 +3027,7 @@ function streamClosed(sess, ev) {
   if (sess.replaced || !liveOn || livePaused || liveEngine !== "stream") return;
   flushStream(sess, true);
   const healthy = sess.ready && Date.now() - sess.openedAt > 15000;
+  if (!sess.ready && sess.model) liveStreamAvoid = sess.model; // closed before it even started: try the other model next
   liveStreamFails = healthy ? 0 : liveStreamFails + 1;
   if (liveStreamFails >= 2) {
     streamFallback(String((ev && ev.reason) || "").slice(0, 120) || "the connection kept closing");

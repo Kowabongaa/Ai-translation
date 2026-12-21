@@ -215,8 +215,9 @@ sentences.
   not what was said. At most one request every 3 seconds, and never more than half
   of the plan's allowance.
 - **Stream** (the last choice on the "Gemini:" button): one open connection to
-  Gemini's live translation model (`gemini-3.5-live-translate-preview`, changeable
-  with `GEMINI_STREAM_MODEL`). The translation appears phrase by phrase while the
+  Gemini's live translation model (`gemini-4-live-translate`; if Gemini refuses it,
+  `gemini-3.5-live-translate-preview` stands in. `GEMINI_STREAM_MODEL` puts another
+  model first). The translation appears phrase by phrase while the
   person is still talking, about half a second behind. The browser connects to
   Gemini directly with a short-lived token made by the server, so the key stays
   hidden. With two-way on, a second connection translates the other direction.

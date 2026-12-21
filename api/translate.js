@@ -81,7 +81,11 @@ const MAX_VOICE_BASE64_CHARS = 60000;   // one reference voice clip (a few secon
 
 // Streaming translation (Gemini Live API). The browser talks to Gemini directly
 // with a short-lived token made here, so the key never leaves the server.
-const STREAM_MODEL = process.env.GEMINI_STREAM_MODEL || "gemini-3.5-live-translate-preview";
+// Streaming models, best first. Gemini 4 Live Translate starts faster; the older
+// one stays as a stand-in if the first is refused. GEMINI_STREAM_MODEL goes first if set.
+const STREAM_MODELS = [process.env.GEMINI_STREAM_MODEL, "gemini-4-live-translate", "gemini-3.5-live-translate-preview"]
+  .map((name) => String(name || "").trim())
+  .filter((name, i, all) => name && all.indexOf(name) === i);
 const STREAM_CODES = { "zh-TW": "zh-Hant", "zh-CN": "zh-Hans", pt: "pt-BR" };
 
 // ---- Who may use the function ------------------------------------------------
@@ -508,15 +512,15 @@ module.exports = async function handler(req, res) {
     // The setup the token is locked to. The transcription switches have been
     // documented in two places, so both layouts are tried.
     const translationConfig = { targetLanguageCode: target, echoTargetLanguage: false };
-    const layouts = [
+    const layoutsFor = (model) => [
       {
-        model: `models/${STREAM_MODEL}`,
+        model: `models/${model}`,
         generationConfig: { responseModalities: ["AUDIO"], translationConfig },
         inputAudioTranscription: {},
         outputAudioTranscription: {}
       },
       {
-        model: `models/${STREAM_MODEL}`,
+        model: `models/${model}`,
         generationConfig: {
           responseModalities: ["AUDIO"],
           inputAudioTranscription: {},
@@ -525,38 +529,50 @@ module.exports = async function handler(req, res) {
         }
       }
     ];
-    let tokenResponse;
+    // "model" asks for one streaming model by name; "avoid" skips one that just
+    // refused a session in this browser. Both only choose among the models above.
+    let models = STREAM_MODELS.includes(body.model) ? [body.model] : STREAM_MODELS.filter((name) => name !== body.avoid);
+    if (!models.length) models = STREAM_MODELS;
+    let tokenResponse = null;
     let tokenData = null;
-    let layout = 0;
+    let granted = null;
     try {
-      for (layout = 0; layout < layouts.length; layout++) {
-        tokenResponse = await fetch("https://generativelanguage.googleapis.com/v1beta/auth_tokens", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify({
-            uses: 1,
-            expireTime: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
-            newSessionExpireTime: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
-            bidiGenerateContentSetup: layouts[layout]
-          })
-        });
-        tokenData = await tokenResponse.json().catch(() => null);
-        if (tokenResponse.status !== 400) break;
+      for (const model of models) {
+        const layouts = layoutsFor(model);
+        for (let layout = 0; layout < layouts.length; layout++) {
+          tokenResponse = await fetch("https://generativelanguage.googleapis.com/v1beta/auth_tokens", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+            body: JSON.stringify({
+              uses: 1,
+              expireTime: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+              newSessionExpireTime: new Date(Date.now() + 2 * 60 * 1000).toISOString(),
+              bidiGenerateContentSetup: layouts[layout]
+            })
+          });
+          tokenData = await tokenResponse.json().catch(() => null);
+          if (tokenResponse.ok && tokenData && tokenData.name) {
+            granted = { model, setup: layouts[layout] };
+            break;
+          }
+          if (tokenResponse.status !== 400) break; // only a refused layout is worth another try with this model
+        }
+        if (granted) break;
       }
     } catch {
       return send(res, 502, { error: "Could not reach Gemini for a streaming session." });
     }
-    if (!tokenResponse.ok || !tokenData || !tokenData.name) {
-      const status = tokenResponse.status === 429 ? 429 : 502;
+    if (!granted) {
+      const status = tokenResponse && tokenResponse.status === 429 ? 429 : 502;
       return send(res, status, {
         error:
-          tokenResponse.status === 429
+          status === 429
             ? "Streaming limit reached for now."
             : "Streaming is not available with this Gemini key right now.",
         detail: String((tokenData && tokenData.error && tokenData.error.message) || "").slice(0, 300)
       });
     }
-    return send(res, 200, { token: tokenData.name, model: STREAM_MODEL, target, setup: layouts[Math.min(layout, layouts.length - 1)] });
+    return send(res, 200, { token: tokenData.name, model: granted.model, target, setup: granted.setup });
   }
 
   const to = LANGUAGES[body.to] ? body.to : null;

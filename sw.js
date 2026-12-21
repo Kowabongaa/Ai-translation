@@ -1,6 +1,6 @@
 // Keeps a copy of the app itself so it opens without a connection (and so it can
 // be installed). Translations are never cached: /api/ requests are left alone.
-const CACHE = "translator-shell-v12";
+const CACHE = "translator-shell-v13";
 const SHELL = ["/", "/styles.css", "/app.js", "/prefs.js", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
