@@ -261,6 +261,22 @@ sentences.
 
 Every visitor's translations count against your Gemini quota.
 
+## A line of models, each with its own allowance
+
+Google gives every model its own free allowance. In December 2026 the free tier
+allowed the main model (`gemini-3-flash-preview`) 5 requests a minute and 20 a
+day, each Flash Lite model 15 a minute and 500 a day, and the Gemma models 30 a
+minute and 14,400 a day. So one model alone runs out quickly.
+
+The server therefore asks a line of models: `GEMINI_MODEL`, then
+`GEMINI_LIVE_MODEL`, then the models in `GEMINI_BACKUPS` (default
+`gemini-3.5-flash-lite,gemma-4-31b-it`). When a model refuses (allowance used
+up), is missing or is overloaded, the next one answers, and that model is left
+out for a while (a minute for a per-minute limit, until the daily reset for a
+daily one). Live phrases start with the lighter models. Gemma models are used
+for text only, without JSON mode or a thinking level. Mode `models` lists the
+models the key can use.
+
 ## Slow answers, and double-checking
 
 Gemini's response time changes a lot from minute to minute (measured on one

@@ -10,7 +10,49 @@
 // model's allowance is used up.
 const MAIN_MODEL = process.env.GEMINI_MODEL || "gemini-3-flash-preview";
 const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-3.1-flash-lite";
-let mainBlockedUntil = 0;
+// Further models, each with an allowance of its own, asked when the two above refuse
+// or are overloaded. On the free tier (December 2026) the main model gets 20 requests
+// a day, each Flash Lite model 500, and the Gemma models 14,400.
+const BACKUP_MODELS = (process.env.GEMINI_BACKUPS || "gemini-3.5-flash-lite,gemma-4-31b-it")
+  .split(",")
+  .map((name) => name.trim())
+  .filter(Boolean);
+// Google gives every model its own allowance (per minute and per day). When one model
+// refuses, the next one in the line answers, and the refusal is remembered so that
+// no time is spent asking that model again while it is still closed.
+const blockedUntil = new Map();
+
+function modelOpen(model) {
+  return Date.now() >= (blockedUntil.get(model) || 0);
+}
+
+function closeModel(model, status, message) {
+  let ms = 0;
+  if (status === 429) {
+    // a daily allowance comes back at midnight Pacific time; a per-minute one within a minute
+    const daily = /per\s*day|perday|daily/i.test(message || "");
+    if (daily) {
+      const now = new Date();
+      const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 8, 5));
+      if (reset <= now) reset.setUTCDate(reset.getUTCDate() + 1);
+      ms = Math.min(reset - now, 6 * 3600 * 1000);
+    } else {
+      ms = 65 * 1000;
+    }
+  } else if (status === 404) {
+    ms = 6 * 3600 * 1000; // this key does not have that model
+  } else if (status >= 500) {
+    ms = 20 * 1000; // overloaded or unavailable just now
+  }
+  if (ms) blockedUntil.set(model, Date.now() + ms);
+}
+
+// The line of models for one request: those still open first, in order of preference.
+function modelLine(preferred, parts) {
+  const hasMedia = parts.some((part) => part && part.inlineData);
+  const line = preferred.filter((name, n, all) => name && all.indexOf(name) === n && !(hasMedia && /^gemma/i.test(name)));
+  return [...line.filter(modelOpen), ...line.filter((name) => !modelOpen(name))].slice(0, 5);
+}
 
 function geminiUrl(model) {
   return (
@@ -231,52 +273,43 @@ async function sendToGemini(apiKey, model, parts, generationConfig, signal) {
 async function askGemini(apiKey, parts, options) {
   const asJson = !(options && options.plainText);
   const live = Boolean(options && options.live);
-  // While the main model is over its allowance, go straight to the other one
-  // instead of paying for a refused request every time.
-  // liteFirst: a quick draft from the lighter model; the main one still backs it up
-  const mainFirst = !live && !(options && options.liteFirst) && Date.now() >= mainBlockedUntil;
-  const models = (mainFirst ? [MAIN_MODEL, LIVE_MODEL] : [LIVE_MODEL, MAIN_MODEL]).filter(
-    (name, n, all) => all.indexOf(name) === n
-  );
+  // Live phrases go to the lighter models first; everything else to the main one first.
+  const usual = live ? [LIVE_MODEL, ...BACKUP_MODELS, MAIN_MODEL] : [MAIN_MODEL, LIVE_MODEL, ...BACKUP_MODELS];
+  // prefer: one of the configured models asked first (for testing a backup model)
+  const first = options && options.prefer && usual.includes(options.prefer) ? [options.prefer] : [];
+  const models = modelLine([...first, ...usual], parts);
 
   let response;
   let data;
-  for (let round = 0; round < 2; round++) {
-  if (round === 1) {
-    // Both models answered "overloaded" or "unavailable". That often passes within a
-    // moment, so they are asked once more, unless this request is on a time limit.
-    if (!response || response.status < 500 || (options && options.timeoutMs)) break;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
   for (let n = 0; n < models.length; n++) {
+    const model = models[n];
     const limits = options && (options.timeoutMs || options.maxTokens) ? { timeoutMs: options.timeoutMs && (n === 0 ? options.timeoutMs : options.timeoutMs + 6000), maxTokens: options.maxTokens } : null;
     const startedAt = Date.now();
-    ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson, options && options.thinking, limits));
-    if (options && options.info) {
-      options.info.model = models[n];
-      // which model was tried, what it answered and how long it took (shown only when asked for)
-      (options.info.tries = options.info.tries || []).push({ model: models[n], status: response.status, ms: Date.now() - startedAt });
-    }
+    // Gemma models take neither a thinking level nor JSON mode: the prompt alone asks for JSON
+    const plain = /^gemma/i.test(model);
+    ({ response, data } = await callGemini(apiKey, model, parts, !plain, plain ? false : asJson, options && options.thinking, limits));
 
-    // A model that does not take a thinking level rejects the setting:
+    // A model that does not take a thinking level, or JSON mode, rejects the setting:
     // ask again without it rather than failing the translation.
-    const message = (data && data.error && data.error.message) || "";
+    let message = (data && data.error && data.error.message) || "";
     if (response.status === 400 && /thinking/i.test(message)) {
-      ({ response, data } = await callGemini(apiKey, models[n], parts, false, asJson, undefined, limits));
+      ({ response, data } = await callGemini(apiKey, model, parts, false, asJson, undefined, limits));
+      message = (data && data.error && data.error.message) || "";
     }
-
-    if (n === models.length - 1) break;
-    if (response.status === 404) continue; // this key does not have that model
-    if (response.status === 504 && limits) continue; // too slow: the other model gets the rest of the time
-    if (response.status >= 500) continue; // overloaded or unavailable: the other model answers
-    if (response.status === 429 && !live) {
-      // allowance used up: the other model keeps Translate working
-      if (models[n] === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
-      continue;
+    if (response.status === 400 && /json|mime/i.test(message)) {
+      ({ response, data } = await callGemini(apiKey, model, parts, false, false, undefined, limits));
+      message = (data && data.error && data.error.message) || "";
     }
+    if (options && options.info) {
+      options.info.model = model;
+      // which model was tried, what it answered and how long it took (shown only when asked for)
+      (options.info.tries = options.info.tries || []).push({ model, status: response.status, ms: Date.now() - startedAt });
+    }
+    if (response.ok) break;
+    closeModel(model, response.status, message);
+    // refused, missing, too slow or overloaded: the next model in the line answers
+    if (response.status === 429 || response.status === 404 || response.status >= 500) continue;
     break;
-  }
-  if (response.ok) break;
   }
 
   if (!response.ok) {
@@ -309,7 +342,7 @@ async function askGemini(apiKey, parts, options) {
 const HEDGE_MS = 1200;
 
 async function askGeminiQuick(apiKey, parts, info, only) {
-  const order = (only || [LIVE_MODEL, MAIN_MODEL]).filter((name, n, all) => all.indexOf(name) === n);
+  const order = modelLine(only || [LIVE_MODEL, MAIN_MODEL], parts).slice(0, 2);
   const attempt = async (model) => {
     const startedAt = Date.now();
     let { response, data } = await callGemini(apiKey, model, parts, true, true, undefined, { timeoutMs: 9000 });
@@ -318,7 +351,7 @@ async function askGeminiQuick(apiKey, parts, info, only) {
       ({ response, data } = await callGemini(apiKey, model, parts, false, true, undefined, { timeoutMs: 9000 }));
     }
     if (info) (info.tries = info.tries || []).push({ model, status: response.status, ms: Date.now() - startedAt });
-    if (response.status === 429 && model === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
+    if (!response.ok) closeModel(model, response.status, message);
     const candidate = data && data.candidates && data.candidates[0];
     const text = ((candidate && candidate.content && candidate.content.parts) || [])
       .map((part) => part.text || "")
@@ -1084,8 +1117,8 @@ Text to translate:
       // a little reasoning before answering: fewer dropped or shifted details than answering at once
       const autoInfo = {};
       let autoTextRaw = fastDraft
-        ? await askGeminiQuick(apiKey, [{ text: autoTextPrompt }], autoInfo, [LIVE_MODEL])
-        : await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
+        ? await askGeminiQuick(apiKey, [{ text: autoTextPrompt }], autoInfo, [LIVE_MODEL, ...BACKUP_MODELS.filter((name) => !/^gemma/i.test(name))])
+        : await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo, prefer: body.debug === true ? String(body.prefer || "") : "" });
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
