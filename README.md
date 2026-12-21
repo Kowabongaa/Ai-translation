@@ -260,3 +260,15 @@ sentences.
 - The function only answers requests coming from the site's own pages
 
 Every visitor's translations count against your Gemini quota.
+
+## Quick draft, then checked
+
+The Translate button first asks for a quick draft (`"fast": true`: the lighter
+model, no tip), shows it at once, and then sends the source and the draft to
+mode `check`. There the main model compares the two detail by detail (names,
+numbers, times, negations, who does what) and either passes the draft or
+returns a corrected one, which replaces it on screen. The tag beside the result
+reads "Gemini · checked" or "Gemini · corrected". A checked answer is
+remembered, so the same sentence costs no further request. Live mode, files and
+translate-while-typing are unchanged. A check lowers the chance of an error of
+meaning; it cannot rule one out.

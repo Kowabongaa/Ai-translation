@@ -295,7 +295,8 @@ function escapeHtml(str) {
 }
 
 // Gemini AI Text Translation (via the server function)
-async function translateWithGemini(text, fromLang, toLang) {
+// fast: a quick draft from the lighter model, which checkDraft() then has verified.
+async function translateWithGemini(text, fromLang, toLang, fast) {
   const data = await callTranslateApi({
     mode: "text",
     text,
@@ -303,7 +304,8 @@ async function translateWithGemini(text, fromLang, toLang) {
     to: toLang.code,
     alt: fromLang.auto ? concreteSrc().code : undefined,
     tone,
-    auto: true
+    auto: true,
+    fast: fast ? true : undefined
   });
   return {
     translation: data.translation || "",
@@ -609,10 +611,44 @@ async function translateLocally(text, wait) {
 
 // Where the translation on screen came from, and the way to a better one.
 function showVia(via) {
-  const label = { device: "On device", gemini: "Gemini", saved: "Saved" }[via] || "";
+  const label = { device: "On device", gemini: "Gemini", saved: "Saved", checked: "Gemini · checked", corrected: "Gemini · corrected" }[via] || "";
   $("r1Via").textContent = label;
   $("r1Via").classList.toggle("hidden", !label);
   $("r1Improve").classList.toggle("hidden", via !== "device" || geminiUse === "never");
+}
+
+// A second look at a quick Gemini draft. The main model compares it with the source,
+// detail by detail, and corrects it if something was lost or changed. The screen is
+// touched only while it still shows this draft.
+function checkDraft(text, draft, sourceCode, targetCode, key, language) {
+  if (geminiUse === "never" || !draft || text.length > 2000 || !sourceCode || !targetCode || sourceCode === targetCode) return;
+  callTranslateApi({ mode: "check", text, translation: draft, from: sourceCode, to: targetCode, tone })
+    .then((verdict) => {
+      const fixed = verdict && verdict.ok === false && verdict.translation ? String(verdict.translation) : "";
+      const final = fixed || draft;
+      const note = (verdict && verdict.note) || "";
+      if (key) cachePut(key, { t: final, n: note, l: language || "", c: 1 });
+      if (fixed) {
+        history.forEach((item) => {
+          if (item.s === text && item.d === draft) item.d = final;
+        });
+        saveState();
+      }
+      if ($("r2Text").textContent !== text || $("r1Text").textContent !== draft) {
+        if (fixed) render();
+        return;
+      }
+      if (fixed) {
+        $("r1Text").textContent = final;
+        render();
+      }
+      if (note) {
+        $("r1Note").textContent = "💡 " + note;
+        $("r1Note").classList.remove("hidden");
+      }
+      showVia(fixed ? "corrected" : "checked");
+    })
+    .catch(() => {}); // no answer: the draft stays as it is
 }
 
 // Execute Translation
@@ -639,7 +675,7 @@ async function runTranslation() {
     const saved = key && !improve ? cacheGet(key) : null;
     if (saved) {
       flipLanguagesIfNeeded(saved.l);
-      res = { translation: saved.t, note: saved.n || "", via: "saved" };
+      res = { translation: saved.t, note: saved.n || "", via: "saved", unchecked: !saved.c, language: saved.l || "" };
     }
     // The device first: instant, free and private. Gemini when the device cannot.
     if (!res && !improve) res = await translateLocally(text, geminiUse === "never");
@@ -648,7 +684,11 @@ async function runTranslation() {
     }
     if (!res) {
       try {
-        res = await translateWithGemini(text, src, dst);
+        // a quick draft now; checkDraft() below has it verified against the source
+        const wasAuto = src.auto;
+        res = await translateWithGemini(text, src, dst, true);
+        res.draft = true;
+        if (wasAuto) res.targetCode = res.target || dst.code;
         if (src.auto) applyDetected(res);
         else flipLanguagesIfNeeded(res.language);
       } catch (geminiError) {
@@ -685,6 +725,10 @@ async function runTranslation() {
       $("r1Note").classList.remove("hidden");
     }
     addHistory(text, res.translation);
+    if ((res.via === "gemini" && res.draft) || (res.via === "saved" && res.unchecked)) {
+      const sourceCode = res.language || (src.auto ? "" : src.code);
+      checkDraft(text, res.translation, sourceCode, res.targetCode || dst.code, key, res.language);
+    }
     if (res.via === "device" && geminiUse === "polish") {
       // Gemini's version replaces the device's as soon as it arrives.
       translateWithGemini(text, src, dst)
@@ -694,7 +738,7 @@ async function runTranslation() {
           $("r1Note").textContent = better.note ? "💡 " + better.note : "";
           $("r1Note").classList.toggle("hidden", !better.note);
           showVia("gemini");
-          if (key) cachePut(key, { t: better.translation, n: better.note, l: better.language || "" });
+          if (key) cachePut(key, { t: better.translation, n: better.note, l: better.language || "", c: 1 });
         })
         .catch(() => {});
     }
@@ -5934,7 +5978,7 @@ async function typeTranslate(text, seq, waited) {
   try {
     const res = await translateWithGemini(text, src, dst);
     if (!res.translation) return;
-    if (key && (!res.language || res.language === src.code)) cachePut(key, { t: res.translation, n: res.note, l: res.language || "" });
+    if (key && (!res.language || res.language === src.code)) cachePut(key, { t: res.translation, n: res.note, l: res.language || "", c: 1 });
     if (!typedStill(seq, text)) return;
     if (src.auto) applyDetected(res);
     else flipLanguagesIfNeeded(res.language);

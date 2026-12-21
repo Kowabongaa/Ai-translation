@@ -233,7 +233,8 @@ async function askGemini(apiKey, parts, options) {
   const live = Boolean(options && options.live);
   // While the main model is over its allowance, go straight to the other one
   // instead of paying for a refused request every time.
-  const mainFirst = !live && Date.now() >= mainBlockedUntil;
+  // liteFirst: a quick draft from the lighter model; the main one still backs it up
+  const mainFirst = !live && !(options && options.liteFirst) && Date.now() >= mainBlockedUntil;
   const models = (mainFirst ? [MAIN_MODEL, LIVE_MODEL] : [LIVE_MODEL, MAIN_MODEL]).filter(
     (name, n, all) => all.indexOf(name) === n
   );
@@ -934,19 +935,62 @@ Text to translate:
       });
     }
 
+    // Check: a second look at a draft translation, by the main model with a little
+    // reasoning. It passes the draft or returns a corrected one.
+    if (body.mode === "check") {
+      const draft = typeof body.translation === "string" ? body.translation.trim().slice(0, 6000) : "";
+      if (!draft) {
+        return send(res, 400, { error: "No translation to check" });
+      }
+      const checkPrompt = `You are checking a translation. The source text is in ${fromLabel}; the draft translation is in ${toLabel}.
+Compare the draft with the source detail by detail: names, numbers, amounts, dates and times, negations, conditions, who does what to whom, and tense. Nothing may be added, left out, or replaced by a word with a different meaning. Idioms must be translated by their meaning, not word for word. The register of the source (formal, businesslike or casual) must be kept.
+If the draft says what the source says and reads naturally in ${toLabel}, it passes. Do not change wording that is only a matter of taste.
+Return strictly valid JSON with keys:
+- "ok": true if the draft passes, false if it must change
+- "translation": when "ok" is false, the corrected translation, changing only what is wrong and keeping the rest of the draft's wording; when "ok" is true, an empty string
+- "why": when "ok" is false, what was wrong, in a few words in English; otherwise an empty string
+- "note": an optional brief 1-sentence cultural or phrasing tip, written in the same language as the source (or empty string "" if straightforward)${topicLine}
+
+Source:
+"""${text}"""
+
+Draft translation:
+"""${draft}"""`;
+      const checkInfo = {};
+      const checkRaw = await askGemini(apiKey, [{ text: checkPrompt }], { thinking: "LOW", info: checkInfo });
+      let verdict = null;
+      try {
+        verdict = parseModelJson(checkRaw);
+      } catch {}
+      let better = verdict && verdict.ok === false ? String(verdict.translation || "").trim() : "";
+      if (better === draft) better = "";
+      // a correction must not lose a glossary term the draft had right
+      if (better && missedTerms(glossary, text, better).length > missedTerms(glossary, text, draft).length) better = "";
+      return send(res, 200, {
+        ok: !better,
+        translation: better,
+        why: better ? String(verdict.why || "").slice(0, 200) : "",
+        note: String((verdict && verdict.note) || "").slice(0, 400),
+        ...(body.debug === true ? { debug: checkInfo.tries || [] } : {})
+      });
+    }
+
     // Either of the two languages may have been typed: Gemini works out which.
     if (body.auto === true) {
+      // fast: a quick draft from the lighter model, with no tip. The app shows it at
+      // once and then has it checked against the source (mode "check").
+      const fastDraft = body.fast === true;
       const autoTextPrompt = `The text below is written in either ${fromLabel} or ${toLabel}. Work out which of the two it is, then translate it into the other one using ${TONE_GUIDES[tone]}. ${ACCURACY_RULE}
 Return strictly valid JSON with keys:
 - "language": code of the language the text is written in: "${from}" or "${to}"
-- "translation": the translated text only
-- "note": an optional brief 1-sentence cultural or phrasing tip, written in the same language as the text (or empty string "" if straightforward)${topicLine}
+- "translation": the translated text only${fastDraft ? "" : `
+- "note": an optional brief 1-sentence cultural or phrasing tip, written in the same language as the text (or empty string "" if straightforward)`}${topicLine}
 
 Text to translate:
 """${text}"""`;
       // a little reasoning before answering: fewer dropped or shifted details than answering at once
       const autoInfo = {};
-      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
+      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], fastDraft ? { liteFirst: true, info: autoInfo } : { thinking: "LOW", info: autoInfo });
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
