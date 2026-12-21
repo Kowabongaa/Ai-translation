@@ -836,7 +836,8 @@ Return strictly valid JSON with keys:
 
 Text to translate:
 """${text}"""`;
-      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }]);
+      // a little reasoning before answering: fewer dropped or shifted details than answering at once
+      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW" });
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
