@@ -299,14 +299,14 @@ async function askGemini(apiKey, parts, options) {
 // keeps one slow or unavailable model from holding up the translation.
 const HEDGE_MS = 1200;
 
-async function askGeminiQuick(apiKey, parts, info) {
-  const order = [LIVE_MODEL, MAIN_MODEL].filter((name, n, all) => all.indexOf(name) === n);
+async function askGeminiQuick(apiKey, parts, info, only) {
+  const order = (only || [LIVE_MODEL, MAIN_MODEL]).filter((name, n, all) => all.indexOf(name) === n);
   const attempt = async (model) => {
     const startedAt = Date.now();
-    let { response, data } = await callGemini(apiKey, model, parts, true, true, undefined, { timeoutMs: 25000 });
+    let { response, data } = await callGemini(apiKey, model, parts, true, true, undefined, { timeoutMs: 9000 });
     const message = (data && data.error && data.error.message) || "";
     if (response.status === 400 && /thinking/i.test(message)) {
-      ({ response, data } = await callGemini(apiKey, model, parts, false, true, undefined, { timeoutMs: 25000 }));
+      ({ response, data } = await callGemini(apiKey, model, parts, false, true, undefined, { timeoutMs: 9000 }));
     }
     if (info) (info.tries = info.tries || []).push({ model, status: response.status, ms: Date.now() - startedAt });
     if (response.status === 429 && model === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
@@ -1002,8 +1002,9 @@ Text to translate:
       });
     }
 
-    // Check: a second look at a draft translation, by the main model with a little
-    // reasoning. It passes the draft or returns a corrected one.
+    // Check: a second look at a translation, by the main model with a little
+    // reasoning. It passes the translation or returns a corrected one. The app asks
+    // for it only when "Double-check translations" is switched on.
     if (body.mode === "check") {
       const draft = typeof body.translation === "string" ? body.translation.trim().slice(0, 6000) : "";
       if (!draft) {
@@ -1024,7 +1025,7 @@ Source:
 Draft translation:
 """${draft}"""`;
       const checkInfo = {};
-      const checkRaw = await askGemini(apiKey, [{ text: checkPrompt }], { thinking: "LOW", info: checkInfo });
+      const checkRaw = await askGemini(apiKey, [{ text: checkPrompt }], { thinking: "LOW", info: checkInfo, timeoutMs: 15000 });
       let verdict = null;
       try {
         verdict = parseModelJson(checkRaw);
@@ -1044,8 +1045,9 @@ Draft translation:
 
     // Either of the two languages may have been typed: Gemini works out which.
     if (body.auto === true) {
-      // fast: a quick draft from the lighter model, with no tip. The app shows it at
-      // once and then has it checked against the source (mode "check").
+      // fast: a quick draft from the lighter model alone, with no tip. The app asks for
+      // it only while the full answer from the main model is taking long, and shows
+      // it until that answer arrives.
       const fastDraft = body.fast === true;
       const autoTextPrompt = `The text below is written in either ${fromLabel} or ${toLabel}. Work out which of the two it is, then translate it into the other one using ${TONE_GUIDES[tone]}. ${ACCURACY_RULE}
 Return strictly valid JSON with keys:
@@ -1057,19 +1059,9 @@ Text to translate:
 """${text}"""`;
       // a little reasoning before answering: fewer dropped or shifted details than answering at once
       const autoInfo = {};
-      let autoTextRaw;
-      if (fastDraft) {
-        try {
-          autoTextRaw = await askGeminiQuick(apiKey, [{ text: autoTextPrompt }], autoInfo);
-        } catch (fastError) {
-          // the quick route failed: the usual one answers instead
-          if (fastError && fastError.upstreamStatus === 429) throw fastError;
-          autoInfo.fastError = String((fastError && fastError.message) || "").slice(0, 200);
-          autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
-        }
-      } else {
-        autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
-      }
+      let autoTextRaw = fastDraft
+        ? await askGeminiQuick(apiKey, [{ text: autoTextPrompt }], autoInfo, [LIVE_MODEL])
+        : await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
@@ -1096,7 +1088,7 @@ Text to translate:
         language: autoParsed.language === to ? to : from,
         translation: String(autoParsed.translation || autoTextRaw),
         note: String(autoParsed.note || ""),
-        ...(body.debug === true ? { debug: autoInfo.tries || [], fastError: autoInfo.fastError || "" } : {})
+        ...(body.debug === true ? { debug: autoInfo.tries || [] } : {})
       });
     }
 

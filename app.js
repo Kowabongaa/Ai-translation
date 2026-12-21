@@ -295,7 +295,7 @@ function escapeHtml(str) {
 }
 
 // Gemini AI Text Translation (via the server function)
-// fast: a quick draft from the lighter model, which checkDraft() then has verified.
+// fast: a quick draft from the lighter model (see translateWithDraft).
 async function translateWithGemini(text, fromLang, toLang, fast) {
   const data = await callTranslateApi({
     mode: "text",
@@ -611,17 +611,59 @@ async function translateLocally(text, wait) {
 
 // Where the translation on screen came from, and the way to a better one.
 function showVia(via) {
-  const label = { device: "On device", gemini: "Gemini", saved: "Saved", checked: "Gemini · checked", corrected: "Gemini · corrected" }[via] || "";
+  const label = { device: "On device", gemini: "Gemini", saved: "Saved", draft: "Draft…", checked: "Gemini · checked", corrected: "Gemini · corrected" }[via] || "";
   $("r1Via").textContent = label;
   $("r1Via").classList.toggle("hidden", !label);
   $("r1Improve").classList.toggle("hidden", via !== "device" || geminiUse === "never");
 }
 
-// A second look at a quick Gemini draft. The main model compares it with the source,
-// detail by detail, and corrects it if something was lost or changed. The screen is
-// touched only while it still shows this draft.
+// The full answer comes from the main model, as always. When it has not arrived after
+// DRAFT_AFTER_MS, the lighter model is asked for a quick draft, which onDraft() puts
+// on screen until the full answer replaces it. If the full answer fails, a draft
+// that did arrive is used instead.
+const DRAFT_AFTER_MS = 1200;
+
+function translateWithDraft(text, fromLang, toLang, onDraft) {
+  let settled = false;
+  let draft = null;
+  let drafting = null;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    drafting = translateWithGemini(text, fromLang, toLang, true)
+      .then((quick) => {
+        if (!quick.translation) return;
+        draft = quick;
+        if (!settled) onDraft(quick);
+      })
+      .catch(() => {});
+  }, DRAFT_AFTER_MS);
+  return translateWithGemini(text, fromLang, toLang).then(
+    (full) => {
+      settled = true;
+      clearTimeout(timer);
+      return full;
+    },
+    async (error) => {
+      clearTimeout(timer);
+      if (drafting && !draft) await drafting;
+      settled = true;
+      if (draft) return { ...draft, note: "", fromDraft: true };
+      throw error;
+    }
+  );
+}
+
+// "Double-check translations": after a Gemini answer is shown, the main model compares
+// it with the source, detail by detail, and corrects it if something was lost or
+// changed. One more request for each translation. The screen is touched only while it
+// still shows this answer.
+let doubleCheck = false;
+try {
+  doubleCheck = localStorage.getItem("tr_check") === "1";
+} catch {}
+
 function checkDraft(text, draft, sourceCode, targetCode, key, language) {
-  if (geminiUse === "never" || !draft || text.length > 2000 || !sourceCode || !targetCode || sourceCode === targetCode) return;
+  if (!doubleCheck || geminiUse === "never" || !draft || text.length > 2000 || !sourceCode || !targetCode || sourceCode === targetCode) return;
   callTranslateApi({ mode: "check", text, translation: draft, from: sourceCode, to: targetCode, tone })
     .then((verdict) => {
       const fixed = verdict && verdict.ok === false && verdict.translation ? String(verdict.translation) : "";
@@ -684,10 +726,15 @@ async function runTranslation() {
     }
     if (!res) {
       try {
-        // a quick draft now; checkDraft() below has it verified against the source
         const wasAuto = src.auto;
-        res = await translateWithGemini(text, src, dst, true);
-        res.draft = true;
+        res = await translateWithDraft(text, src, dst, (quick) => {
+          // shown while the full answer is still on its way
+          $("r1Text").textContent = quick.translation;
+          $("r1Text").classList.remove("placeholder");
+          $("r2Text").textContent = text;
+          $("r2Text").classList.remove("placeholder");
+          showVia("draft");
+        });
         if (wasAuto) res.targetCode = res.target || dst.code;
         if (src.auto) applyDetected(res);
         else flipLanguagesIfNeeded(res.language);
@@ -725,7 +772,7 @@ async function runTranslation() {
       $("r1Note").classList.remove("hidden");
     }
     addHistory(text, res.translation);
-    if ((res.via === "gemini" && res.draft) || (res.via === "saved" && res.unchecked)) {
+    if (res.via === "gemini" || (res.via === "saved" && res.unchecked)) {
       const sourceCode = res.language || (src.auto ? "" : src.code);
       checkDraft(text, res.translation, sourceCode, res.targetCode || dst.code, key, res.language);
     }
@@ -5996,6 +6043,12 @@ $("input").addEventListener("input", () => {
   if (text.length < 2) return;
   const seq = typeSeq;
   typeTimer = setTimeout(() => typeTranslate(text, seq, TYPE_DEVICE_MS), TYPE_DEVICE_MS);
+});
+
+$("checkToggle").checked = doubleCheck;
+$("checkToggle").addEventListener("change", () => {
+  doubleCheck = $("checkToggle").checked;
+  try { localStorage.setItem("tr_check", doubleCheck ? "1" : "0"); } catch {}
 });
 
 $("typeAheadToggle").checked = typeAhead;
