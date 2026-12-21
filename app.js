@@ -4151,6 +4151,63 @@ async function shrinkImage(file) {
   });
 }
 
+// ---- Reading a photo on the device (Tesseract), when Gemini is off or out of quota ----
+const OCR_CODES = {
+  en: "eng", "zh-TW": "chi_tra", "zh-CN": "chi_sim", ja: "jpn", ko: "kor", id: "ind", ms: "msa", th: "tha", vi: "vie",
+  fil: "fil", hi: "hin", ar: "ara", es: "spa", pt: "por", fr: "fra", de: "deu", it: "ita", nl: "nld", ru: "rus", tr: "tur"
+};
+const OCR_DATA = "https://cdn.jsdelivr.net/npm/@tesseract.js-data"; // one reading pack per language, 2 to 12 MB, kept by the browser
+
+async function readImageOnDevice(blob, lang) {
+  const code = OCR_CODES[lang.code];
+  if (!code) throw new Error(`Photos in ${lang.name} cannot be read on this device.`);
+  const mod = await import("./vendor/tesseract/tesseract.esm.min.js");
+  const createWorker = mod.createWorker || (mod.default && mod.default.createWorker);
+  const base = new URL("./vendor/tesseract/", location.href).href;
+  const worker = await createWorker(code, 1, {
+    workerPath: base + "worker.min.js",
+    corePath: base,
+    langPath: `${OCR_DATA}/${code}/4.0.0_best_int`,
+    logger(m) {
+      if (m.status === "recognizing text") $("goLabel").textContent = `Reading… ${Math.round((m.progress || 0) * 100)}%`;
+      else if (/language|traineddata/.test(m.status || "")) $("goLabel").textContent = "Getting the reading pack…";
+    }
+  });
+  try {
+    const { data } = await worker.recognize(blob);
+    // the reader puts a space between Chinese, Japanese and Korean characters
+    return String(data.text || "")
+      .replace(/([\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af，。、！？：；「」（）])[ \t]+(?=[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af，。、！？：；「」（）])/g, "$1")
+      .replace(/[ \t]+\n/g, "\n")
+      .trim();
+  } finally {
+    try { await worker.terminate(); } catch {}
+  }
+}
+
+async function translateImageOnDevice(blob) {
+  const reading = concreteSrc(); // the reader has to be told the language
+  const text = await readImageOnDevice(blob, reading);
+  if (!text) return { text: "", translation: "" };
+  const from = reading.code === dst.code ? concreteSrc() : reading;
+  const lines = [];
+  for (const line of text.split("\n")) {
+    const out = line.trim() ? await translateOnDevice(line, from, dst, true) : "";
+    if (out === null) {
+      throw new Error("The text was read, but this language pair is not on this device yet (Profile › Offline packs).");
+    }
+    lines.push(out);
+  }
+  return {
+    text,
+    translation: lines.join("\n"),
+    note: "Read and translated on this device, without Gemini.",
+    language: from.code,
+    target: dst.code,
+    onDevice: true
+  };
+}
+
 let imageBusy = false;
 
 async function translateImage(file) {
@@ -4165,20 +4222,29 @@ async function translateImage(file) {
   $("r1Note").classList.add("hidden");
   try {
     const small = await shrinkImage(file);
-    const res = await callTranslateApi({
-      mode: "image",
-      image: await blobToBase64(small),
-      mimeType: "image/jpeg",
-      from: src.code,
-      to: dst.code,
-      alt: src.auto ? concreteSrc().code : undefined,
-      tone
-    });
+    let res;
+    try {
+      res = await callTranslateApi({
+        mode: "image",
+        image: await blobToBase64(small),
+        mimeType: "image/jpeg",
+        from: src.code,
+        to: dst.code,
+        alt: src.auto ? concreteSrc().code : undefined,
+        tone
+      });
+    } catch (err) {
+      // Gemini is off, or out of quota: read the photo here instead
+      if (!(err && (err.blocked || err.status === 429)) || !("Translator" in self)) throw err;
+      res = await translateImageOnDevice(small);
+    }
     if (!res.text) {
       toast("No readable text was found in that image");
       return;
     }
     if (src.auto) applyDetected(res);
+    showVia(res.onDevice ? "device" : "gemini");
+    $("r1Improve").classList.add("hidden");
     $("input").value = res.text;
     updateClearButton();
     $("r1Text").textContent = res.translation;

@@ -23,8 +23,8 @@ Settings > Gemini use decides how much is sent to Gemini:
 - **Polish**: the device answers first, then Gemini's version replaces it.
 - **Never**: nothing is sent to Gemini. Text, Word, text files and PDFs with real
   text are translated on the device, Live runs with Gemini off, and summaries come
-  from Chrome's built-in model when the computer has it. Photos, two-way listening
-  and call audio are unavailable in this mode.
+  from Chrome's built-in model when the computer has it. Two-way listening, call
+  audio, Stream and suggested replies are unavailable in this mode.
 
 Also on the device:
 
@@ -36,6 +36,12 @@ Also on the device:
   lines of Live mode.
 - **Glossary** terms are also applied to on-device translations.
 - PDFs are read with pdf.js (`vendor/`, Apache-2.0).
+- **Photos without Gemini**: in Never mode, or when Gemini's limit is reached, the
+  photo is read in the browser by Tesseract (`vendor/tesseract/`, Apache-2.0) and
+  translated on the device. Each language needs a reading pack of 2 to 12 MB,
+  fetched once from jsDelivr. It is less accurate than Gemini, especially on
+  Chinese, handwriting and busy photos, and it has to be told the language (it uses
+  the language on the left).
 
 ## Protecting your Gemini quota
 
