@@ -183,13 +183,32 @@ function parseModelJson(text) {
   return JSON.parse(cleaned);
 }
 
-async function callGemini(apiKey, model, parts, withThinkingLevel, asJson, thinkingLevel) {
+async function callGemini(apiKey, model, parts, withThinkingLevel, asJson, thinkingLevel, limits) {
   const generationConfig = asJson ? { responseMimeType: "application/json" } : {};
   if (withThinkingLevel) {
     generationConfig.thinkingConfig = { thinkingLevel: thinkingLevel || THINKING_LEVEL };
   }
+  if (limits && limits.maxTokens) generationConfig.maxOutputTokens = limits.maxTokens;
+  // An answer that takes too long is given up on, so another model can be tried
+  // before the 60 seconds this function may run are over.
+  const stopper = limits && limits.timeoutMs ? new AbortController() : null;
+  const timer = stopper ? setTimeout(() => stopper.abort(), limits.timeoutMs) : null;
+  try {
+    return await sendToGemini(apiKey, model, parts, generationConfig, stopper && stopper.signal);
+  } catch (err) {
+    if (stopper && stopper.signal.aborted) {
+      return { response: { ok: false, status: 504 }, data: { error: { message: "Gemini took too long to answer." } } };
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function sendToGemini(apiKey, model, parts, generationConfig, signal) {
   const response = await fetch(geminiUrl(model), {
     method: "POST",
+    signal: signal || undefined,
     headers: {
       "Content-Type": "application/json",
       "x-goog-api-key": apiKey
@@ -222,17 +241,20 @@ async function askGemini(apiKey, parts, options) {
   let response;
   let data;
   for (let n = 0; n < models.length; n++) {
-    ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson, options && options.thinking));
+    const limits = options && (options.timeoutMs || options.maxTokens) ? { timeoutMs: options.timeoutMs && (n === 0 ? options.timeoutMs : options.timeoutMs + 6000), maxTokens: options.maxTokens } : null;
+    ({ response, data } = await callGemini(apiKey, models[n], parts, true, asJson, options && options.thinking, limits));
+    if (options && options.info) options.info.model = models[n];
 
     // A model that does not take a thinking level rejects the setting:
     // ask again without it rather than failing the translation.
     const message = (data && data.error && data.error.message) || "";
     if (response.status === 400 && /thinking/i.test(message)) {
-      ({ response, data } = await callGemini(apiKey, models[n], parts, false, asJson));
+      ({ response, data } = await callGemini(apiKey, models[n], parts, false, asJson, undefined, limits));
     }
 
     if (n === models.length - 1) break;
     if (response.status === 404) continue; // this key does not have that model
+    if (response.status === 504 && limits) continue; // too slow: the other model gets the rest of the time
     if (response.status === 429 && !live) {
       // allowance used up: the other model keeps Translate working
       if (models[n] === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
@@ -460,14 +482,15 @@ module.exports = async function handler(req, res) {
         : `Work out which language most of the text on the page is in. If it is ${toLabel}, translate into ${fromLabel}; otherwise translate into ${toLabel}.`;
       const pagePrompt = `This image is one page of a document. Find every separate piece of text on it: a title, a heading, a paragraph, one list item, one table cell, a caption, a label, a speech bubble. A paragraph is one piece; list items, table cells and lines that belong to different things are separate pieces.
 ${pageDirection} Use ${TONE_GUIDES[tone]}. ${ACCURACY_RULE}
-Translate each piece on its own. Leave out of the list every piece that needs no translation: text already in the language you are translating into, numbers, codes, page numbers, names kept as they are, and romanisation or phonetic spelling (such as pinyin or zhuyin).
+Translate each piece on its own. Leave out of the list every piece that needs no translation: text already in the language you are translating into, numbers, codes, page numbers, names kept as they are, and romanisation or phonetic spelling (such as pinyin or zhuyin). Never list a piece whose translation would read the same as what is printed. List at most 70 pieces; when a page has more, take the main text first.
 For each remaining piece give:
 - "box_2d": [ymin, xmin, ymax, xmax], the tight box around the whole piece as whole numbers from 0 to 1000, where 0,0 is the top-left corner of the image
 - "translation": the translation of the piece
 - "lines": how many lines the piece takes up on the page
 - "bold": true if it is printed in bold
 Return strictly valid JSON: {"into": "<code of the language you translated into: ${body.fixed ? to : `${to} or ${from}`}>", "blocks": [ ... ]}. If the page has no text to translate, return an empty "blocks" list.${topicLine}`;
-      const pageRaw = await askGemini(apiKey, [{ inlineData: { data: pageImage, mimeType: pageType } }, { text: pagePrompt }], { thinking: "LOW" });
+      const pageInfo = {};
+      const pageRaw = await askGemini(apiKey, [{ inlineData: { data: pageImage, mimeType: pageType } }, { text: pagePrompt }], { timeoutMs: 24000, maxTokens: 8192, info: pageInfo });
       let pageSeen = null;
       try {
         pageSeen = parseModelJson(pageRaw);
@@ -487,7 +510,7 @@ Return strictly valid JSON: {"into": "<code of the language you translated into:
           };
         })
         .filter((b) => b.box.length === 4 && b.box.every((v) => Number.isFinite(v)) && b.box[2] > b.box[0] && b.box[3] > b.box[1] && b.translation);
-      return send(res, 200, { into: !body.fixed && pageSeen.into === from ? from : to, blocks: pageBlocks });
+      return send(res, 200, { into: !body.fixed && pageSeen.into === from ? from : to, blocks: pageBlocks, model: pageInfo.model || "" });
     }
 
     if (body.mode === "image") {

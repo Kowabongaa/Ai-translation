@@ -5278,7 +5278,14 @@ async function translatePdfKeepingLayout(file, job) {
     if (picture && geminiUse !== "never") {
       $("docStatus").textContent = `Reading page ${n} as a picture${layouts.length > 1 ? ` (${k + 1} of ${layouts.length})` : ""}… each one takes a few seconds.`;
       try {
-        const seen = await readPageAsPicture(canvas, turn, fixed, job);
+        let seen;
+        try {
+          seen = await readPageAsPicture(canvas, turn, fixed, job);
+        } catch (err) {
+          // one more try when Gemini was too slow or its answer could not be read
+          if (!(err && (err.status === 502 || err.status === 504)) || job !== docJob) throw err;
+          seen = await readPageAsPicture(canvas, turn, fixed, job);
+        }
         if (job !== docJob) return false;
         if (!fixed) {
           if (!src.auto && seen.into === turn.from.code) turn = { from: turn.to, to: turn.from };
