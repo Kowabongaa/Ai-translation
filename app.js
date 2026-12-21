@@ -645,7 +645,8 @@ function translateWithDraft(text, fromLang, toLang, onDraft) {
     },
     async (error) => {
       clearTimeout(timer);
-      if (drafting && !draft) await drafting;
+      // a draft that is still on its way gets a moment to arrive, not longer
+      if (drafting && !draft) await Promise.race([drafting, new Promise((resolve) => setTimeout(resolve, 2500))]);
       settled = true;
       if (draft) return { ...draft, note: "", fromDraft: true };
       throw error;
@@ -739,9 +740,10 @@ async function runTranslation() {
         if (src.auto) applyDetected(res);
         else flipLanguagesIfNeeded(res.language);
       } catch (geminiError) {
-        // Gemini's allowance is used up: translate on the device instead of failing.
+        // Gemini's allowance is used up, or it did not answer: translate on the device instead of failing.
         let fromLang = src;
-        if (geminiError && geminiError.status === 429) {
+        const geminiDown = Boolean(geminiError) && (geminiError.status === 429 || geminiError.status >= 500 || !geminiError.status);
+        if (geminiDown) {
           flipLanguagesIfNeeded(guessLanguageByScript(text));
           fromLang = src;
           if (src.auto) {
@@ -752,9 +754,9 @@ async function runTranslation() {
             }
           }
         }
-        const local = geminiError && geminiError.status === 429 && !fromLang.auto ? await translateOnDevice(text, fromLang, dst) : null;
+        const local = geminiDown && !fromLang.auto ? await translateOnDevice(text, fromLang, dst) : null;
         if (local === null) throw geminiError;
-        res = { translation: local, note: "Gemini's limit is reached, so this was translated on your device." };
+        res = { translation: local, note: geminiError.status === 429 ? "Gemini's limit is reached, so this was translated on your device." : "Gemini did not answer, so this was translated on your device." };
       }
     }
     if (!res.via) {

@@ -241,6 +241,13 @@ async function askGemini(apiKey, parts, options) {
 
   let response;
   let data;
+  for (let round = 0; round < 2; round++) {
+  if (round === 1) {
+    // Both models answered "overloaded" or "unavailable". That often passes within a
+    // moment, so they are asked once more, unless this request is on a time limit.
+    if (!response || response.status < 500 || (options && options.timeoutMs)) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
   for (let n = 0; n < models.length; n++) {
     const limits = options && (options.timeoutMs || options.maxTokens) ? { timeoutMs: options.timeoutMs && (n === 0 ? options.timeoutMs : options.timeoutMs + 6000), maxTokens: options.maxTokens } : null;
     const startedAt = Date.now();
@@ -268,6 +275,8 @@ async function askGemini(apiKey, parts, options) {
       continue;
     }
     break;
+  }
+  if (response.ok) break;
   }
 
   if (!response.ok) {
