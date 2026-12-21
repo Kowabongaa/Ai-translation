@@ -1753,6 +1753,67 @@ nav button.on::after {
   }
 }
 
+/* ---- where a translation came from, offline packs ---- */
+.via-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  margin-left: 8px;
+  white-space: nowrap;
+}
+
+.improve-btn {
+  margin-top: 8px;
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--blue);
+  cursor: pointer;
+}
+
+.pack-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+
+.pack-row span:first-child {
+  flex: 1;
+  font-weight: 600;
+}
+
+.pack-state {
+  color: var(--muted);
+  font-size: 13px;
+  text-align: end;
+}
+
+.pack-state.ready {
+  color: var(--green);
+  font-weight: 700;
+}
+
+.pack-get {
+  border: 0;
+  border-radius: 999px;
+  padding: 5px 12px;
+  background: var(--blue);
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
 /* ---- dark theme ---- */
 html[data-theme="dark"] {
   color-scheme: dark;

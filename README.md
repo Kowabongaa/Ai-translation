@@ -11,6 +11,32 @@ environment variable and is used by `api/translate.js`.
 - `prefs.js` - theme and the language of the interface
 - `manifest.webmanifest`, `sw.js`, `icons/` - make the site installable as an app and let it open offline
 
+## Working without Gemini
+
+Settings > Gemini use decides how much is sent to Gemini:
+
+- **Only when needed** (default): text is translated by the browser's own translator
+  when its language pack is installed (Chrome on a computer; newer Android Chrome).
+  The result is tagged "On device" and "Improve with Gemini" fetches Gemini's version.
+  Gemini is still used for what the device cannot do: photos, scanned PDFs, two-way
+  and call audio, Stream, summaries, suggested replies.
+- **Polish**: the device answers first, then Gemini's version replaces it.
+- **Never**: nothing is sent to Gemini. Text, Word, text files and PDFs with real
+  text are translated on the device, Live runs with Gemini off, and summaries come
+  from Chrome's built-in model when the computer has it. Photos, two-way listening
+  and call audio are unavailable in this mode.
+
+Also on the device:
+
+- **Offline packs** (Profile tab): shows and downloads the translation packs for the
+  chosen languages, the speech packs (so Live listens without Google's cloud speech
+  service), and the summary model.
+- **Remembered translations**: a sentence Gemini has translated is kept (the newest
+  300), so repeating it costs no request. This covers the Translate button and the
+  lines of Live mode.
+- **Glossary** terms are also applied to on-device translations.
+- PDFs are read with pdf.js (`vendor/`, Apache-2.0).
+
 ## Protecting your Gemini quota
 
 The site is public, so anyone with the link uses your key. Two brakes are built in:

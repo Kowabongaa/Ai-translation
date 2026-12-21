@@ -41,6 +41,12 @@ try {
 } catch {}
 
 async function callTranslateApi(payload, retried) {
+  if (geminiUse === "never" && payload.mode !== "hello") {
+    // the one door every Gemini request goes through: "Never" means never
+    const blocked = new Error("Gemini is switched off (Settings › Gemini use).");
+    blocked.blocked = true;
+    throw blocked;
+  }
   let response;
   try {
     const headers = { "Content-Type": "application/json" };
@@ -102,9 +108,137 @@ let tone = localStorage.getItem("tr_tone") || "natural";
 let autoTranslateVoice = localStorage.getItem("tr_auto_voice") !== "false";
 let currentResult = null;
 let pickingTarget = "src";
-// "gemini": most natural. "device": Chrome's built-in translator, no key and no limits.
-let engine = localStorage.getItem("tr_engine") === "device" ? "device" : "gemini";
+// How much Gemini is used.
+//   "needed": translate on the device when it can; Gemini only for what the device cannot do
+//   "polish": as above, and Gemini then improves each device translation
+//   "never":  nothing is ever sent to Gemini
+let geminiUse = localStorage.getItem("tr_gemini");
+if (!["polish", "needed", "never"].includes(geminiUse)) geminiUse = "needed";
+let forceGemini = false; // set by "Improve with Gemini" for one translation
 const deviceTranslators = {};
+const deviceMissing = {}; // pair -> when it was last found not ready
+
+// ---- Translation cache: the same sentence is never sent to Gemini twice ----
+const CACHE_MAX = 300;
+let translationCache = new Map();
+try {
+  translationCache = new Map(JSON.parse(localStorage.getItem("tr_cache")) || []);
+} catch {}
+let cacheSaveTimer = null;
+
+function shortHash(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return String(h);
+}
+
+function cacheKey(kind, from, to, text, extra) {
+  return [kind, from, to, tone, glossary ? shortHash(glossary) : "", extra || "", text].join("\u0001");
+}
+
+function cacheGet(key) {
+  const hit = translationCache.get(key);
+  if (hit === undefined) return null;
+  translationCache.delete(key); // move to the fresh end
+  translationCache.set(key, hit);
+  return hit;
+}
+
+function cachePut(key, value) {
+  if (key.length > 900) return;
+  translationCache.delete(key);
+  translationCache.set(key, value);
+  while (translationCache.size > CACHE_MAX) translationCache.delete(translationCache.keys().next().value);
+  clearTimeout(cacheSaveTimer);
+  cacheSaveTimer = setTimeout(() => {
+    try { localStorage.setItem("tr_cache", JSON.stringify([...translationCache])); } catch {}
+  }, 800);
+}
+
+// ---- Glossary for on-device translation ----
+// The device's translator knows nothing about the glossary, so its terms are
+// swapped for codes it leaves alone, and swapped back afterwards.
+function glossaryEntries() {
+  return glossary
+    .split("\n")
+    .map((line) => {
+      const at = line.indexOf("=");
+      const term = (at < 0 ? line : line.slice(0, at)).trim();
+      const meaning = at < 0 ? "" : line.slice(at + 1).trim();
+      return { term, meaning };
+    })
+    .filter((entry) => entry.term);
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function protectTerms(text) {
+  const swaps = [];
+  let out = text;
+  const hide = (needle, put) => {
+    if (!needle) return false;
+    const latin = /^[\w\s.'&-]+$/.test(needle);
+    const pattern = new RegExp(latin ? `(?<![A-Za-z0-9])${escapeRegExp(needle)}(?![A-Za-z0-9])` : escapeRegExp(needle), "gi");
+    if (!pattern.test(out)) return false;
+    const code = `GX${swaps.length}J7`;
+    out = out.replace(pattern, ` ${code} `);
+    swaps.push({ code, put });
+    return true;
+  };
+  glossaryEntries().forEach(({ term, meaning }) => {
+    // "term = translation" works in both directions; a bare name stays as it is
+    if (!hide(term, meaning || term) && meaning) hide(meaning, term);
+  });
+  return {
+    text: swaps.length ? out.replace(/\s{2,}/g, " ").trim() : text,
+    restore(translated) {
+      let back = String(translated);
+      swaps.forEach(({ code, put }, n) => {
+        back = back.replace(new RegExp(`\\s?G\\s?X\\s?${n}\\s?J\\s?7\\s?`, "gi"), (hit, offset, whole) => {
+          const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+          const before = whole[offset - 1] || "";
+          const after = whole[offset + hit.length] || "";
+          const left = /^\s/.test(hit) && before && !cjk.test(before) && !cjk.test(put[0]) ? " " : "";
+          const right = /\s$/.test(hit) && after && !cjk.test(after) && !/[.,!?;:，。！？]/.test(after) && !cjk.test(put[put.length - 1]) ? " " : "";
+          return left + put + right;
+        });
+      });
+      return back;
+    }
+  };
+}
+
+// Translates with a device translator, keeping the glossary's terms.
+async function translateKeepingTerms(translator, text) {
+  if (!glossary) return translator.translate(text);
+  const guarded = protectTerms(text);
+  return guarded.restore(await translator.translate(guarded.text));
+}
+
+// ---- Listening on the device (no cloud speech service) ----
+// The languages whose speech pack is known to be installed (found out in
+// Profile › Offline packs; asking the browser is left to that screen).
+let localSpeech = {};
+try {
+  localSpeech = JSON.parse(localStorage.getItem("tr_speech_local")) || {};
+} catch {}
+
+function setLocalSpeech(code, ready) {
+  if (ready) localSpeech[code] = "available";
+  else delete localSpeech[code];
+  try { localStorage.setItem("tr_speech_local", JSON.stringify(localSpeech)); } catch {}
+}
+
+// Call on a new recogniser: it listens on the device when that language's pack is installed.
+function useLocalSpeech(rec, code) {
+  if (localSpeech[code] !== "available" || !("processLocally" in rec)) return;
+  rec.processLocally = true;
+  rec.addEventListener("error", (e) => {
+    if (e.error === "language-not-supported" || e.error === "service-not-allowed") setLocalSpeech(code, false);
+  });
+}
 
 // Voice Recording State
 let isRecording = false;
@@ -138,7 +272,7 @@ function saveState() {
   localStorage.setItem("tr_favorites", JSON.stringify(favorites));
   localStorage.setItem("tr_voice_mode", voiceMode);
   localStorage.setItem("tr_tone", tone);
-  localStorage.setItem("tr_engine", engine);
+  localStorage.setItem("tr_gemini", geminiUse);
   localStorage.setItem("tr_auto_voice", String(autoTranslateVoice));
 }
 
@@ -222,7 +356,7 @@ function render() {
   $("modalVoiceMode").value = voiceMode;
   $("toneSelect").value = tone;
   $("modalTone").value = tone;
-  $("modalEngine").value = engine;
+  $("modalEngine").value = geminiUse;
   $("autoTranslateVoice").checked = autoTranslateVoice;
 
   updateClearButton();
@@ -408,25 +542,74 @@ async function detectOnDevice(text) {
 
 // Translate with the browser's own translator (Chrome on a computer). It runs on
 // the device: no API key, no request limit. Returns null when it is not available.
-async function translateOnDevice(text, fromLang, toLang) {
+// wait = false: only when the language pack is already installed (answers at once).
+async function getDeviceTranslator(fromLang, toLang, wait) {
   if (!("Translator" in self) || !fromLang.local || !toLang.local) return null;
   const options = {
     sourceLanguage: LIVE_LOCAL_CODES[fromLang.code],
     targetLanguage: LIVE_LOCAL_CODES[toLang.code]
   };
   const key = `${options.sourceLanguage}>${options.targetLanguage}`;
+  if (deviceTranslators[key]) return deviceTranslators[key];
+  if (!wait && deviceMissing[key] && Date.now() - deviceMissing[key] < 60000) return null;
   try {
-    if (!deviceTranslators[key]) {
-      const availability = await self.Translator.availability(options);
-      if (availability === "unavailable") return null;
-      if (availability !== "available") toast("Getting the on-device translator ready...");
-      deviceTranslators[key] = await self.Translator.create(options);
+    const availability = await Promise.race([
+      self.Translator.availability(options),
+      new Promise((done) => setTimeout(() => done("slow"), wait ? 8000 : 700))
+    ]);
+    if (availability === "unavailable" || availability === "slow" || (!wait && availability !== "available")) {
+      deviceMissing[key] = Date.now();
+      return null;
     }
-    const out = await deviceTranslators[key].translate(text);
+    if (availability !== "available") toast("Getting the on-device translator ready...");
+    deviceTranslators[key] = await self.Translator.create(options);
+    delete deviceMissing[key];
+    return deviceTranslators[key];
+  } catch {
+    deviceMissing[key] = Date.now();
+    return null;
+  }
+}
+
+async function translateOnDevice(text, fromLang, toLang, wait = true) {
+  const translator = await getDeviceTranslator(fromLang, toLang, wait);
+  if (!translator) return null;
+  try {
+    const out = await translateKeepingTerms(translator, text);
     return out ? String(out) : null;
   } catch {
     return null;
   }
+}
+
+// The Translate button on the device. Returns null when the device cannot do it.
+async function translateLocally(text, wait) {
+  if (!("Translator" in self)) return null;
+  const guess = guessLanguageByScript(text);
+  let from = src;
+  let to = dst;
+  if (src.auto) {
+    const found = await detectOnDevice(text);
+    if (!found) return null;
+    from = found;
+    to = found.code === dst.code ? concreteSrc() : dst;
+  } else if (guess && guess.code === dst.code && guess.code !== src.code) {
+    from = dst; // typed in the right-hand language: translate the other way
+    to = src;
+  }
+  const local = await translateOnDevice(text, from, to, wait);
+  if (local === null) return null;
+  if (src.auto) applyDetected({ language: from.code, target: to.code });
+  else flipLanguagesIfNeeded(guess);
+  return { translation: local, note: "", via: "device" };
+}
+
+// Where the translation on screen came from, and the way to a better one.
+function showVia(via) {
+  const label = { device: "On device", gemini: "Gemini", saved: "Saved" }[via] || "";
+  $("r1Via").textContent = label;
+  $("r1Via").classList.toggle("hidden", !label);
+  $("r1Improve").classList.toggle("hidden", via !== "device" || geminiUse === "never");
 }
 
 // Execute Translation
@@ -439,29 +622,26 @@ async function runTranslation() {
 
   $("go").disabled = true;
   $("goLabel").textContent = "Translating...";
-  $("r1Text").textContent = engine === "device" ? "Translating on this device..." : "Translating with Gemini AI...";
+  $("r1Text").textContent = geminiUse === "never" ? "Translating on this device..." : "Translating...";
+  const improve = forceGemini;
+  forceGemini = false;
   $("r1Text").classList.add("placeholder");
   $("r1Note").classList.add("hidden");
 
   try {
     let res = null;
-    if (engine === "device") {
-      flipLanguagesIfNeeded(guessLanguageByScript(text));
-      let fromLang = src;
-      if (src.auto) {
-        const found = await detectOnDevice(text);
-        if (!found) {
-          throw new Error("Couldn't tell which language this is without Gemini. Pick the language on the left, or switch the engine to Gemini in Settings.");
-        }
-        applyDetected({ language: found.code, target: found.code === dst.code ? concreteSrc().code : dst.code });
-        fromLang = src.auto ? found : src;
-      }
-      const local = await translateOnDevice(text, fromLang, dst);
-      if (local === null) {
-        throw new Error("On-device translation isn't available in this browser for these languages (it needs Chrome on a computer). Switch the engine to Gemini in Settings.");
-      }
-      res = { translation: local, note: "" };
-    } else {
+    const key = src.auto ? "" : cacheKey("text", src.code, dst.code, text);
+    const saved = key && !improve ? cacheGet(key) : null;
+    if (saved) {
+      flipLanguagesIfNeeded(saved.l);
+      res = { translation: saved.t, note: saved.n || "", via: "saved" };
+    }
+    // The device first: instant, free and private. Gemini when the device cannot.
+    if (!res && !improve) res = await translateLocally(text, geminiUse === "never");
+    if (!res && geminiUse === "never") {
+      throw new Error("This language pair is not on this device yet. Download it in Profile › Offline packs, or allow Gemini in Settings.");
+    }
+    if (!res) {
       try {
         res = await translateWithGemini(text, src, dst);
         if (src.auto) applyDetected(res);
@@ -485,6 +665,11 @@ async function runTranslation() {
         res = { translation: local, note: "Gemini's limit is reached, so this was translated on your device." };
       }
     }
+    if (!res.via) {
+      res.via = /translated on your device/.test(res.note) ? "device" : "gemini";
+      if (res.via === "gemini" && key && res.translation) cachePut(key, { t: res.translation, n: res.note, l: res.language || "" });
+    }
+    showVia(res.via);
     $("r1Text").textContent = res.translation;
     $("r1Text").classList.remove("placeholder");
     $("r2Text").textContent = text;
@@ -495,7 +680,21 @@ async function runTranslation() {
       $("r1Note").classList.remove("hidden");
     }
     addHistory(text, res.translation);
+    if (res.via === "device" && geminiUse === "polish") {
+      // Gemini's version replaces the device's as soon as it arrives.
+      translateWithGemini(text, src, dst)
+        .then((better) => {
+          if (!better.translation || $("input").value.trim() !== text) return;
+          $("r1Text").textContent = better.translation;
+          $("r1Note").textContent = better.note ? "💡 " + better.note : "";
+          $("r1Note").classList.toggle("hidden", !better.note);
+          showVia("gemini");
+          if (key) cachePut(key, { t: better.translation, n: better.note, l: better.language || "" });
+        })
+        .catch(() => {});
+    }
   } catch (err) {
+    showVia("");
     console.error(err);
     $("r1Text").textContent = err.message || "Translation error. Please try again.";
     toast(err.message || "Translation failed");
@@ -589,6 +788,7 @@ function startContinuousSpeechRecognition() {
 
   recognition = new SpeechRecognition();
   recognition.lang = src.speech;
+  useLocalSpeech(recognition, src.speech);
   recognition.continuous = true;
   recognition.interimResults = true;
 
@@ -1072,7 +1272,7 @@ $("closeSettingsModal").onclick = () => $("settingsModal").classList.add("hidden
 $("saveSettingsBtn").onclick = () => {
   voiceMode = $("modalVoiceMode").value;
   tone = $("modalTone").value;
-  engine = $("modalEngine").value === "device" ? "device" : "gemini";
+  geminiUse = ["polish", "needed", "never"].includes($("modalEngine").value) ? $("modalEngine").value : "needed";
   saveState();
   render();
   $("settingsModal").classList.add("hidden");
@@ -1276,7 +1476,7 @@ function checkGeminiOff() {
     // Translate anything that was said while the translator was still loading.
     liveSegments.filter((seg) => !seg.dst && !seg.draft && !seg.mine).forEach((seg) => {
       const words = seg.src;
-      liveLocal.translate(words).then((out) => {
+      translateKeepingTerms(liveLocal, words).then((out) => {
         if (!seg.dst && out && seg.src === words) {
           seg.draft = out;
           finishWithoutGemini(seg);
@@ -1301,6 +1501,7 @@ function liveSpend() {
 }
 
 function updatePlanButton() {
+  if (geminiUse === "never") livePlanKey = "off"; // Settings say no Gemini at all
   $("livePlanBtn").textContent = `Gemini: ${livePlan().label}`;
   updateLiveMeter();
 }
@@ -1528,6 +1729,10 @@ function restartLiveEngine() {
 }
 
 function setPlan(key) {
+  if (geminiUse === "never" && key !== "off") {
+    toast("Gemini is switched off in Settings (Gemini use: Never).");
+    return;
+  }
   livePlanKey = key;
   livePlanChosen = true;
   try { localStorage.setItem("tr_live_plan", livePlanKey); } catch {}
@@ -1791,7 +1996,7 @@ async function runLiveDraft() {
     liveLocalNext = null;
     const phrase = liveProvSeq;
     try {
-      const out = text.trim() ? await liveLocal.translate(text) : "";
+      const out = text.trim() ? await translateKeepingTerms(liveLocal, text) : "";
       if (phrase === liveProvSeq && liveInterim.trim()) $("liveNowDst").textContent = out;
     } catch {
       /* keep the last draft */
@@ -2063,7 +2268,7 @@ function addLiveSegment(text, knownTranslation, mine, waitingClip) {
     lineDone(seg);
   } else {
     if (liveLocal) {
-      liveLocal.translate(clean).then((out) => {
+      translateKeepingTerms(liveLocal, clean).then((out) => {
         if (!seg.dst && out && seg.src === clean) {
           seg.draft = out;
           dstEl.textContent = out;
@@ -2079,8 +2284,13 @@ function addLiveSegment(text, knownTranslation, mine, waitingClip) {
       finishWithoutGemini(seg);
     }
     if (livePlanKey !== "off") {
-      livePending.push(seg);
-      pumpLive();
+      const remembered = cacheGet(liveCacheKey(seg));
+      if (remembered) {
+        applyLiveResult(seg, remembered.t, remembered.h); // said before: no new request
+      } else {
+        livePending.push(seg);
+        pumpLive();
+      }
     }
   }
   scrollLiveFeed();
@@ -2113,6 +2323,25 @@ function pumpLive() {
   translateLiveBatch(batch);
 }
 
+function liveCacheKey(seg) {
+  return cacheKey("live", seg.from, seg.to, seg.src, liveTopic);
+}
+
+// Gemini's answer for one line (fresh, or remembered from an earlier time it was said).
+function applyLiveResult(seg, translation, heard) {
+  if (heard && heard !== seg.src) {
+    // Gemini worked out what was really said: show the corrected words.
+    seg.src = heard;
+    seg.srcEl.textContent = heard;
+    seg.srcEl.classList.add("fixed");
+  }
+  seg.dst = translation;
+  seg.dstEl.textContent = translation || seg.draft || "(no translation)";
+  seg.dstEl.classList.remove("pending", "failed");
+  if (translation) seg.dstEl.classList.remove("draft");
+  if (seg.dst || seg.draft) lineDone(seg);
+}
+
 function translateLiveBatch(batch) {
   liveInFlight = 1;
   liveLastBatchAt = Date.now();
@@ -2135,17 +2364,8 @@ function translateLiveBatch(batch) {
         const item = items[n] || {};
         const translation = String(item.translation || "").trim();
         const heard = String(item.heard || "").trim();
-        if (heard && heard !== seg.src) {
-          // Gemini worked out what was really said: show the corrected words.
-          seg.src = heard;
-          seg.srcEl.textContent = heard;
-          seg.srcEl.classList.add("fixed");
-        }
-        seg.dst = translation;
-        seg.dstEl.textContent = translation || seg.draft || "(no translation)";
-        seg.dstEl.classList.remove("pending", "failed");
-        if (translation) seg.dstEl.classList.remove("draft");
-        if (seg.dst || seg.draft) lineDone(seg);
+        if (translation) cachePut(liveCacheKey(seg), { t: translation, h: heard });
+        applyLiveResult(seg, translation, heard);
       });
       if (liveOn && !livePaused && Date.now() >= liveBackoffUntil) {
         setLiveStatus(listeningText(), "on");
@@ -2226,6 +2446,7 @@ function startLiveSpeech() {
   const rec = new SpeechRecognition();
   liveRec = rec;
   rec.lang = src.speech;
+  useLocalSpeech(rec, src.speech);
   rec.continuous = true;
   rec.interimResults = true;
 
@@ -2991,6 +3212,11 @@ function stopLiveEngines() {
 }
 
 function startLiveEngine() {
+  if (geminiUse === "never" && livePlanKey !== "off") {
+    livePlanKey = "off";
+    updatePlanButton();
+    updateTwoWayButton();
+  }
   if (livePlanKey === "off" && !(SpeechRecognition && !liveSpeechBroken)) {
     setLiveStatus("This browser needs Gemini to listen. Use Chrome, or switch Gemini on.", "warn");
     checkGeminiOff();
@@ -3036,6 +3262,11 @@ function openLive() {
   updatePredictButton();
   updatePlanButton();
   updateTwoWayButton();
+  if (geminiUse === "never" && livePlanKey !== "off") {
+    livePlanKey = "off";
+    updatePlanButton();
+    updateTwoWayButton();
+  }
   updateSourceButton();
   updateSpeakButton();
   updateFloatButton();
@@ -3239,14 +3470,25 @@ function loadSummary() {
   body.append(wait);
   const seq = summarySeq;
   const sent = summaryTranscript();
-  callTranslateApi({
-    mode: "summary",
-    from: summarySource.a.code,
-    to: summarySource.b.code,
-    lang: summaryView,
-    text: sent.text,
-    topic: summarySource.stored ? "" : liveTopic
-  })
+  const lang = summaryView;
+  const viaGemini = () =>
+    callTranslateApi({
+      mode: "summary",
+      from: summarySource.a.code,
+      to: summarySource.b.code,
+      lang,
+      text: sent.text,
+      topic: summarySource.stored ? "" : liveTopic
+    });
+  const asked =
+    geminiUse === "never"
+      ? summarizeOnDevice(sent.text, lang)
+      : viaGemini().catch((err) => {
+          // out of quota: the browser's own model can still write a shorter summary
+          if (err && err.status === 429 && "Summarizer" in self) return summarizeOnDevice(sent.text, lang);
+          throw err;
+        });
+  asked
     .then((data) => {
       data.trimmed = sent.trimmed;
       summaryCache[key] = data;
@@ -3274,6 +3516,35 @@ function setSummaryActions(on) {
   ["summaryPdf", "summaryDownload", "summaryCopy"].forEach((id) => {
     $(id).disabled = !on;
   });
+}
+
+// A summary from the browser's built-in model (Chrome on a computer): no Gemini request.
+async function summarizeOnDevice(text, langCode) {
+  if (!("Summarizer" in self)) {
+    throw new Error("Summaries need Gemini, or Chrome's built-in model on a computer. Allow Gemini in Settings to get one.");
+  }
+  const input = text.slice(-12000);
+  const wanted = (LIVE_LOCAL_CODES[langCode] || langCode).split("-")[0];
+  const run = async (type) => {
+    let model;
+    try {
+      model = await self.Summarizer.create({ type, format: "plain-text", length: "medium", outputLanguage: wanted });
+    } catch {
+      model = await self.Summarizer.create({ type, format: "plain-text", length: "medium" });
+    }
+    try {
+      return String(await model.summarize(input));
+    } finally {
+      try { model.destroy(); } catch {}
+    }
+  };
+  const overview = (await run("tldr")).trim();
+  const points = (await run("key-points"))
+    .split("\n")
+    .map((line) => line.replace(/^\s*[-*•\d.)]+\s*/, "").trim())
+    .filter(Boolean)
+    .slice(0, 8);
+  return { lang: langCode, title: "", overview, keyPoints: points, decisions: [], actionItems: [], openQuestions: [], headings: {}, onDevice: true };
 }
 
 // The sections of a summary that have something in them: [heading, lines]
@@ -3318,6 +3589,7 @@ function buildSummaryInto(holder, data, withTranscript, onScreen) {
       holder.append(ul);
     });
     if (data.trimmed) add("p", "The conversation was long: this summary covers its most recent part.", "summary-meta");
+    if (data.onDevice) add("p", "Written on this device, without Gemini: shorter and simpler than a Gemini summary.", "summary-meta");
   }
   if (!withTranscript) return;
   if (data) add("h2", (data.headings && data.headings.transcript) || "Transcript");
@@ -3952,6 +4224,7 @@ $("input").addEventListener("paste", (e) => {
 const DOC_PIECE_CHARS = 6000;     // one request's worth of text
 const DOC_MAX_CHARS = 120000;     // longest text document translated in one go
 const DOC_MAX_PDF = 3 * 1024 * 1024;
+const DOC_TEXT_TYPES = ["txt", "md", "markdown", "srt", "vtt", "csv", "log", "json", "html", "htm", "xml"];
 let docJob = 0;
 let docResult = "";
 let docName = "document";
@@ -4119,6 +4392,102 @@ function renderMarkdownInto(holder, markdown) {
   });
 }
 
+// The text of a PDF, read in the browser (pdf.js). Empty for a scanned PDF.
+async function pdfToText(file) {
+  const pdfjs = await import("./vendor/pdf.min.mjs");
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.min.mjs", location.href).href;
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+  const join = (a, b) => (!a ? b : cjk.test(a[a.length - 1]) || cjk.test(b[0] || "") || a.endsWith("-") ? a + b : a + " " + b);
+  const paragraphs = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const content = await (await doc.getPage(n)).getTextContent();
+    let line = "";
+    let para = "";
+    let lastY = null;
+    let lastH = 10;
+    const endLine = () => {
+      if (line.trim()) para = join(para, line.trim());
+      line = "";
+    };
+    const endPara = () => {
+      endLine();
+      if (para) paragraphs.push(para);
+      para = "";
+    };
+    for (const item of content.items) {
+      if (typeof item.str !== "string") continue;
+      const y = item.transform[5];
+      const h = item.height || lastH;
+      if (lastY !== null && Math.abs(y - lastY) > h * 1.9) endPara();
+      else if (lastY !== null && Math.abs(y - lastY) > h * 0.5) endLine();
+      line += item.str;
+      if (item.hasEOL) endLine();
+      if (item.str.trim()) {
+        lastY = y;
+        lastH = h;
+      }
+    }
+    endPara();
+  }
+  return paragraphs.join("\n\n");
+}
+
+// Translates a document line by line with the device's translator, keeping the
+// Markdown marks (headings, bullets, table bars) where they were.
+async function translateDocOnDevice(text, from, to, job) {
+  const lines = text.split("\n");
+  const total = lines.filter((line) => line.trim()).length || 1;
+  const out = [];
+  let done = 0;
+  const say = async (piece) => {
+    if (!piece.trim()) return piece;
+    const parts = piece.length > 1200 ? piece.match(/[^.!?。！？]+[.!?。！？]*\s*/g) || [piece] : [piece];
+    let result = "";
+    for (const part of parts) {
+      const got = part.trim() ? await translateOnDevice(part, from, to, true) : part;
+      result += got === null ? part : got + (/\s$/.test(part) && !/\s$/.test(got) ? " " : "");
+    }
+    return result.trim();
+  };
+  for (const line of lines) {
+    if (job !== docJob) return null;
+    if (!line.trim() || /^\s*\|[\s:|-]+\|\s*$/.test(line)) {
+      out.push(line);
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      const cells = line.trim().slice(1, -1).split("|");
+      const turned = [];
+      for (const cell of cells) turned.push(" " + (await say(cell.trim())) + " ");
+      out.push("|" + turned.join("|") + "|");
+    } else {
+      const parts = /^(\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+|>\s+)?)([\s\S]*)$/.exec(line);
+      out.push(parts[1] + (await say(parts[2])));
+    }
+    done += 1;
+    if (done % 5 === 0 || done === total) {
+      $("docStatus").textContent = `Translating on this device… ${Math.round((done / total) * 100)}%`;
+      docResult = out.join("\n");
+      if (done % 25 === 0) renderMarkdownInto($("docBody"), docResult);
+    }
+  }
+  return out.join("\n");
+}
+
+// Which languages a document goes between when it is translated on the device.
+async function devicePairFor(sample, wait) {
+  if (geminiUse === "polish" || !("Translator" in self)) return null;
+  let from = src;
+  if (src.auto) {
+    from = await detectOnDevice(sample.slice(0, 600));
+    if (!from) return null;
+  }
+  const to = from.code === dst.code ? concreteSrc() : dst;
+  if (from.code === to.code) return null;
+  return (await getDeviceTranslator(from, to, wait)) ? { from, to } : null;
+}
+
 function setDocActions(on) {
   ["docPdf", "docDownload", "docCopy"].forEach((id) => {
     $(id).disabled = !on;
@@ -4152,7 +4521,38 @@ async function translateFile(file) {
   $("docModal").classList.remove("hidden");
   const base = { mode: "document", from: src.code, to: dst.code, tone };
   try {
-    if (ext === "pdf" || file.type === "application/pdf") {
+    const isPdf = ext === "pdf" || file.type === "application/pdf";
+    // The device first: read the text here and translate it here, with no size limit.
+    let localText = null;
+    if (geminiUse !== "polish" && "Translator" in self) {
+      if (isPdf && file.size <= 40 * 1048576) {
+        try { localText = await pdfToText(file); } catch { localText = null; }
+      } else if (ext === "docx") {
+        localText = await docxToText(file);
+      } else if (!isPdf && (DOC_TEXT_TYPES.includes(ext) || file.type.startsWith("text/"))) {
+        localText = await file.text();
+      }
+      localText = localText ? localText.replace(/\r\n?/g, "\n").trim() : "";
+    }
+    const pair = localText ? await devicePairFor(localText, geminiUse === "never") : null;
+    if (pair) {
+      $("docStatus").textContent = "Translating on this device…";
+      const local = await translateDocOnDevice(localText, pair.from, pair.to, job);
+      if (local === null || job !== docJob) return;
+      docResult = local;
+      renderMarkdownInto($("docBody"), docResult);
+      $("docStatus").textContent = "Translated on this device, without Gemini.";
+      setDocActions(true);
+      return;
+    }
+    if (geminiUse === "never") {
+      throw new Error(
+        localText === ""
+          ? "No text could be read from this file on the device (a scanned PDF needs Gemini)."
+          : "This language pair is not on this device yet. Download it in Profile › Offline packs."
+      );
+    }
+    if (isPdf) {
       if (file.size > DOC_MAX_PDF) {
         throw new Error(`PDFs up to 3 MB can be translated. This one is ${(file.size / 1048576).toFixed(1)} MB.`);
       }
@@ -4167,7 +4567,7 @@ async function translateFile(file) {
     } else {
       let text;
       if (ext === "docx") text = await docxToText(file);
-      else if (["txt", "md", "markdown", "srt", "vtt", "csv", "log", "json", "html", "htm", "xml"].includes(ext) || file.type.startsWith("text/")) text = await file.text();
+      else if (DOC_TEXT_TYPES.includes(ext) || file.type.startsWith("text/")) text = await file.text();
       else throw new Error("That file type isn't supported. Use a PDF, a Word file (.docx) or a text file.");
       text = text.replace(/\r\n?/g, "\n").trim();
       if (!text) throw new Error("No text was found in that file.");
@@ -4218,5 +4618,140 @@ $("docPdf").onclick = () => {
   renderMarkdownInto($("printArea"), docResult);
   printArea(`${docName} (${dst.name})`);
 };
+
+// =========================================================================
+// IMPROVE WITH GEMINI, and OFFLINE PACKS (what this device can do by itself)
+// =========================================================================
+
+$("r1Improve").onclick = () => {
+  forceGemini = true;
+  runTranslation();
+};
+
+const PACK_TEXT = {
+  available: "Ready",
+  downloadable: "Not downloaded",
+  downloading: "Downloading…",
+  unavailable: "Not available on this device",
+  unsupported: "Not supported in this browser"
+};
+
+function quickly(promise) {
+  return Promise.race([promise, new Promise((done) => setTimeout(() => done("unavailable"), 2000))]).catch(() => "unavailable");
+}
+
+async function renderPacks() {
+  const list = $("packList");
+  const a = concreteSrc();
+  const b = dst;
+  const rows = [];
+  const translator = (from, to) => ({
+    label: `Translate ${from.name} → ${to.name}`,
+    check: () =>
+      "Translator" in self && from.local && to.local
+        ? quickly(self.Translator.availability({ sourceLanguage: LIVE_LOCAL_CODES[from.code], targetLanguage: LIVE_LOCAL_CODES[to.code] }))
+        : "unsupported",
+    get: (progress) =>
+      self.Translator.create({
+        sourceLanguage: LIVE_LOCAL_CODES[from.code],
+        targetLanguage: LIVE_LOCAL_CODES[to.code],
+        monitor(m) {
+          m.addEventListener("downloadprogress", (e) => progress(e.loaded || 0));
+        }
+      }).then((made) => {
+        deviceTranslators[`${LIVE_LOCAL_CODES[from.code]}>${LIVE_LOCAL_CODES[to.code]}`] = made;
+      })
+  });
+  const speech = (lang) => ({
+    label: `Listen in ${lang.name}`,
+    code: lang.speech,
+    // asked only when the user taps Check: some browsers answer this slowly
+    ask: true,
+    check: () =>
+      SpeechRecognition && typeof SpeechRecognition.available === "function"
+        ? quickly(SpeechRecognition.available({ langs: [lang.speech], processLocally: true })).then((status) => {
+            setLocalSpeech(lang.speech, status === "available");
+            return status;
+          })
+        : "unsupported",
+    get: () =>
+      SpeechRecognition.install({ langs: [lang.speech], processLocally: true }).then((ok) => {
+        if (ok === false) throw new Error("not installed");
+        setLocalSpeech(lang.speech, true);
+      })
+  });
+  rows.push(translator(a, b), translator(b, a), speech(a), speech(b), {
+    label: "Summaries on this device",
+    check: () => ("Summarizer" in self ? quickly(self.Summarizer.availability()) : "unsupported"),
+    get: (progress) =>
+      self.Summarizer.create({
+        monitor(m) {
+          m.addEventListener("downloadprogress", (e) => progress(e.loaded || 0));
+        }
+      }).then((made) => {
+        try { made.destroy(); } catch {}
+      })
+  });
+  list.textContent = "";
+  for (const row of rows) {
+    const line = document.createElement("div");
+    line.className = "pack-row";
+    const name = document.createElement("span");
+    name.textContent = row.label;
+    const state = document.createElement("span");
+    state.className = "pack-state";
+    state.textContent = "Checking…";
+    line.append(name, state);
+    list.append(line);
+    const supported = !row.ask || (SpeechRecognition && typeof SpeechRecognition.available === "function");
+    if (row.ask && supported && localSpeech[row.code] !== "available") {
+      state.textContent = "";
+      const ask = document.createElement("button");
+      ask.type = "button";
+      ask.className = "pack-get";
+      ask.textContent = "Check";
+      ask.onclick = () => {
+        ask.remove();
+        state.textContent = "Checking…";
+        look();
+      };
+      line.append(ask);
+      continue;
+    }
+    look();
+    function look() {
+      Promise.resolve(row.check()).then(shown);
+    }
+    function shown(status) {
+      state.textContent = PACK_TEXT[status] || PACK_TEXT.unavailable;
+      state.classList.toggle("ready", status === "available");
+      if (status !== "downloadable" && status !== "downloading") return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pack-get";
+      btn.textContent = "Download";
+      btn.onclick = () => {
+        btn.remove();
+        state.textContent = PACK_TEXT.downloading;
+        row
+          .get((loaded) => {
+            state.textContent = `Downloading ${Math.round(loaded * 100)}%`;
+          })
+          .then(
+            () => {
+              state.textContent = PACK_TEXT.available;
+              state.classList.add("ready");
+            },
+            () => {
+              state.textContent = "The download did not finish. Try again.";
+            }
+          );
+      };
+      line.append(btn);
+    }
+  }
+}
+
+document.querySelector("nav button[data-tab='profile']").addEventListener("click", renderPacks);
 
 render();

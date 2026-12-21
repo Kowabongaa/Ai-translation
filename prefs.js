@@ -186,7 +186,30 @@ const WORDS = {
   "Translation failed": ["翻譯失敗", "Terjemahan gagal"],
   "Copy unavailable": ["無法複製", "Tidak bisa menyalin"],
   "Translating...": ["翻譯中…", "Menerjemahkan..."],
-  "Copied": ["已複製", "Disalin"]
+  "Copied": ["已複製", "Disalin"],
+  // On the device
+  "On device": ["本機翻譯", "Di perangkat"],
+  "Saved": ["已記住", "Tersimpan"],
+  "Improve with Gemini": ["用 Gemini 改善", "Perbaiki dengan Gemini"],
+  "Gemini use": ["Gemini 使用方式", "Penggunaan Gemini"],
+  "Only when needed (this device translates first)": ["需要時才用（先由本機翻譯）", "Hanya bila perlu (perangkat ini menerjemahkan dulu)"],
+  "Polish (Gemini improves every translation)": ["潤飾（每次都由 Gemini 改善）", "Poles (Gemini memperbaiki setiap terjemahan)"],
+  "Never (everything stays on this device)": ["永不使用（全部留在本機）", "Tidak pernah (semuanya tetap di perangkat ini)"],
+  "Offline packs": ["離線語言包", "Paket luring"],
+  "What this device can do by itself for the two languages chosen, with no Gemini and no connection.": ["針對目前選的兩種語言，本機不靠 Gemini、不連網能做到的事。", "Yang bisa dilakukan perangkat ini sendiri untuk dua bahasa yang dipilih, tanpa Gemini dan tanpa koneksi."],
+  "Ready": ["已就緒", "Siap"],
+  "Not downloaded": ["尚未下載", "Belum diunduh"],
+  "Download": ["下載", "Unduh"],
+  "Check": ["檢查", "Periksa"],
+  "Checking…": ["檢查中…", "Memeriksa…"],
+  "Downloading…": ["下載中…", "Mengunduh…"],
+  "Not available on this device": ["本機無法使用", "Tidak tersedia di perangkat ini"],
+  "Not supported in this browser": ["此瀏覽器不支援", "Tidak didukung di browser ini"],
+  "Summaries on this device": ["本機摘要", "Ringkasan di perangkat ini"],
+  "Translating on this device…": ["本機翻譯中…", "Menerjemahkan di perangkat ini…"],
+  "Translated on this device, without Gemini.": ["已在本機翻譯，未使用 Gemini。", "Diterjemahkan di perangkat ini, tanpa Gemini."],
+  "Gemini is switched off (Settings › Gemini use).": ["Gemini 已關閉（設定 › Gemini 使用方式）。", "Gemini dimatikan (Pengaturan › Penggunaan Gemini)."],
+  "Written on this device, without Gemini: shorter and simpler than a Gemini summary.": ["由本機撰寫，未使用 Gemini：比 Gemini 的摘要短而簡單。", "Ditulis di perangkat ini, tanpa Gemini: lebih pendek dan sederhana daripada ringkasan Gemini."]
 };
 
 // Messages with a changing part: [pattern, Traditional Chinese, Indonesian]
@@ -220,7 +243,11 @@ const PATTERNS = [
   [/^Translating part (\d+) of (\d+) into (.+)…$/, "正在翻譯第 $1/$2 部分（$3）…", "Menerjemahkan bagian $1 dari $2 ke $3…"],
   [/^Translating the PDF into (.+)… this can take up to a minute\.$/, "正在把 PDF 翻譯成 $1…最多需要一分鐘。", "Menerjemahkan PDF ke $1… bisa sampai satu menit."],
   [/^Catching up: (\d+) parts waiting.*$/, "追趕中：還有 $1 段等待翻譯", "Mengejar: $1 bagian menunggu"],
-  [/^(\d+) lines? · /, "$1 行 · ", "$1 baris · "]
+  [/^(\d+) lines? · /, "$1 行 · ", "$1 baris · "],
+  [/^Translate (.+) → (.+)$/, "翻譯 $1 → $2", "Terjemahkan $1 → $2"],
+  [/^Listen in (.+)$/, "聆聽 $1", "Mendengarkan $1"],
+  [/^Downloading (\d+)%$/, "下載中 $1%", "Mengunduh $1%"],
+  [/^Translating on this device… (\d+)%$/, "本機翻譯中… $1%", "Menerjemahkan di perangkat ini… $1%"]
 ];
 
 // Text the app shows that is not its own wording: what people typed or said,

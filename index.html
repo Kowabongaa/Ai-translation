@@ -124,6 +124,7 @@
         <div class="res-head">
           <span class="flag" id="r1Flag">🇹🇼</span>
           <span id="r1Name">中文 (繁體)</span>
+          <span class="via-tag hidden" id="r1Via"></span>
           <span class="actions">
             <button class="icon-btn fav-btn" id="favCurrent" aria-label="Save to favorites" title="Favorite" type="button">
               <svg viewBox="0 0 24 24"><path d="m12 2 3 6.5 7 .8-5.2 4.8 1.4 7L12 17.6 5.8 21l1.4-7L2 9.3l7-.8z"/></svg>
@@ -140,6 +141,7 @@
         </div>
         <p class="res-text placeholder" id="r1Text" dir="auto">請輸入要翻譯的內容...</p>
         <p class="res-note hidden" id="r1Note"></p>
+        <button class="improve-btn hidden" id="r1Improve" type="button">Improve with Gemini</button>
       </div>
 
       <div class="res">
@@ -267,6 +269,12 @@
     </div>
 
     <div class="glossary-card">
+      <h3>Offline packs</h3>
+      <p class="muted-sub">What this device can do by itself for the two languages chosen, with no Gemini and no connection.</p>
+      <div id="packList"></div>
+    </div>
+
+    <div class="glossary-card">
       <h3>Install as an app</h3>
       <p class="muted-sub" id="installHint"></p>
       <button class="v-btn done hidden" id="installBtn" type="button">Install Translator</button>
@@ -328,10 +336,11 @@
         </select>
       </div>
       <div class="modal-field">
-        <label for="modalEngine">Translation engine (Translate button)</label>
+        <label for="modalEngine">Gemini use</label>
         <select id="modalEngine">
-          <option value="gemini">Gemini AI (most natural, uses the server's quota)</option>
-          <option value="device">On this device (no limits; Chrome on a computer)</option>
+          <option value="needed">Only when needed (this device translates first)</option>
+          <option value="polish">Polish (Gemini improves every translation)</option>
+          <option value="never">Never (everything stays on this device)</option>
         </select>
       </div>
       <div class="modal-field">
