@@ -316,6 +316,9 @@ async function translateWithGemini(text, fromLang, toLang) {
 
 // Gemini Multimodal Audio Transcription + Translation (via the server function)
 async function transcribeAndTranslateAudio(audioBlob, fromLang, toLang, live, auto) {
+  if (whisperOn && (geminiUse === "never" || (live && livePlanKey === "off"))) {
+    return transcribeClipOnDevice(audioBlob, fromLang, toLang, auto); // on this device, no Gemini
+  }
   if (audioBlob.size > MAX_AUDIO_BYTES) {
     throw new Error("Recording is too long for AI Audio. Try a shorter clip, or use Live Mic.");
   }
@@ -1438,7 +1441,12 @@ function liveVoiceLevel() {
 }
 
 function twoWayActive() {
-  return liveTwoWay && livePlanKey !== "off";
+  return liveTwoWay && (livePlanKey !== "off" || whisperOn);
+}
+
+// Clips are written down and translated on this device (Gemini off, speech model installed).
+function localClips() {
+  return whisperOn && livePlanKey === "off";
 }
 let liveLastBatchAt = 0;
 let liveTopic = "";
@@ -1533,8 +1541,8 @@ function endCallShare() {
 // Mic -> Call audio -> Mic + call -> Mic
 async function cycleSource() {
   const next = liveSource === "mic" ? "call" : liveSource === "call" ? "both" : "mic";
-  if (next !== "mic" && livePlanKey === "off") {
-    toast("Call audio needs Gemini. Switch Gemini on first.");
+  if (next !== "mic" && livePlanKey === "off" && !whisperOn) {
+    toast("Call audio needs Gemini, or the speech model from Profile › Offline packs.");
     return;
   }
   if (next !== "mic" && !liveCallStream) {
@@ -1738,7 +1746,7 @@ function setPlan(key) {
   try { localStorage.setItem("tr_live_plan", livePlanKey); } catch {}
   updatePlanButton();
   updateTwoWayButton();
-  if (key === "off" && liveSource !== "mic") {
+  if (key === "off" && liveSource !== "mic" && !whisperOn) {
     liveSource = "mic"; // shared sound can only be heard through Gemini
     endCallShare();
     updateSourceButton();
@@ -1767,11 +1775,11 @@ function updateTwoWayButton() {
 }
 
 function toggleTwoWay() {
-  if (!liveTwoWay && livePlanKey === "off") {
+  if (!liveTwoWay && livePlanKey === "off" && !whisperOn) {
     toast("Two-way needs Gemini. Tap the Gemini button to switch it on.");
     return;
   }
-  if (liveTwoWay && livePlanKey === "off") {
+  if (liveTwoWay && livePlanKey === "off" && !whisperOn) {
     toast("Two-way is waiting for Gemini. Tap the Gemini button to switch it on.");
     return;
   }
@@ -2652,6 +2660,16 @@ async function startLiveChunks() {
   liveEngineStartedAt = 0;
   liveLoudest = 0;
   if (!(await openLiveInputs("chunks"))) return;
+  if (localClips()) {
+    setLiveStatus("Loading the speech model…", "on");
+    try {
+      await loadWhisper();
+    } catch {
+      setLiveHint("The speech model could not be loaded. Check the connection, or tap here to switch Gemini on.", true, "gemini-on");
+      return;
+    }
+    if (!liveOn || livePaused || liveEngine !== "chunks") return;
+  }
   liveEngineStartedAt = Date.now();
   setLiveStatus(listeningText(), "on");
   setLiveNow("Listening… translations arrive every few seconds.", "");
@@ -2972,6 +2990,7 @@ function stopStreamPlayback() {
 // How long one clip should be. Each clip is one Gemini request, so on average a
 // clip must last as long as the plan's gap between requests.
 function clipTiming() {
+  if (localClips()) return { min: 1200, max: 7000 }; // no request budget to respect on the device
   const gap = 60000 / livePlan().perMinute; // Saver 10 s, Balanced 5 s, Fast 1 s
   return {
     min: Math.max(800, Math.round(gap * 0.8)),
@@ -3088,7 +3107,7 @@ function pumpClips() {
     liveClipsSkipped += 1;
   }
   const now = Date.now();
-  while (liveClipQueue.length && liveClipsInFlight < 2 && now >= liveBackoffUntil && liveCanSpend()) {
+  while (liveClipQueue.length && liveClipsInFlight < (localClips() ? 1 : 2) && now >= liveBackoffUntil && (localClips() || liveCanSpend())) {
     sendLiveClip(liveClipQueue.shift());
   }
   if (!liveClipQueue.length) return;
@@ -3100,7 +3119,7 @@ function pumpClips() {
   if (liveOn && !livePaused && !liveSpeakingReply && liveClipQueue.length >= 2 && now >= liveBackoffUntil) {
     setLiveStatus(
       `Catching up: ${liveClipQueue.length} parts waiting` +
-        (liveCanSpend() ? "" : ` (the ${livePlan().label} plan allows ${livePlan().perMinute} a minute)`),
+        (localClips() || liveCanSpend() ? "" : ` (the ${livePlan().label} plan allows ${livePlan().perMinute} a minute)`),
       "warn"
     );
   }
@@ -3108,7 +3127,7 @@ function pumpClips() {
 
 function sendLiveClip(item) {
   liveClipsInFlight += 1;
-  liveSpend();
+  if (!localClips()) liveSpend();
   transcribeAndTranslateAudio(item.blob, item.from, item.to, true, item.twoWay)
     .then((res) => {
       const transcript = String(res.transcript || "").trim();
@@ -3154,6 +3173,9 @@ function sendLiveClip(item) {
         return;
       }
       removeLiveSegment(item.seg);
+      if (err && err.noPack) {
+        setLiveHint("The words were heard, but the translation pack for these languages is not on this device. Download it in Profile › Offline packs. Tap to hide.", true, "stream-off");
+      }
     })
     .finally(() => {
       liveClipsInFlight -= 1;
@@ -3217,7 +3239,7 @@ function startLiveEngine() {
     updatePlanButton();
     updateTwoWayButton();
   }
-  if (livePlanKey === "off" && !(SpeechRecognition && !liveSpeechBroken)) {
+  if (livePlanKey === "off" && !whisperOn && !(SpeechRecognition && !liveSpeechBroken)) {
     setLiveStatus("This browser needs Gemini to listen. Use Chrome, or switch Gemini on.", "warn");
     checkGeminiOff();
     return;
@@ -4168,6 +4190,7 @@ async function readImageOnDevice(blob, lang) {
     workerPath: base + "worker.min.js",
     corePath: base,
     langPath: `${OCR_DATA}/${code}/4.0.0_best_int`,
+    errorHandler() {}, // failures come back through the promise; without this they are also thrown loose
     logger(m) {
       if (m.status === "recognizing text") $("goLabel").textContent = `Reading… ${Math.round((m.progress || 0) * 100)}%`;
       else if (/language|traineddata/.test(m.status || "")) $("goLabel").textContent = "Getting the reading pack…";
@@ -4747,6 +4770,10 @@ async function renderPacks() {
       })
   });
   rows.push(translator(a, b), translator(b, a), speech(a), speech(b), {
+    label: "Speech model for two-way and call audio (about 200 MB)",
+    check: () => (whisperOn ? "available" : "downloadable"),
+    get: (progress) => loadWhisper(progress)
+  }, {
     label: "Summaries on this device",
     check: () => ("Summarizer" in self ? quickly(self.Summarizer.availability()) : "unsupported"),
     get: (progress) =>
@@ -4819,5 +4846,123 @@ async function renderPacks() {
 }
 
 document.querySelector("nav button[data-tab='profile']").addEventListener("click", renderPacks);
+
+// =========================================================================
+// SPEECH MODEL ON THE DEVICE (Whisper): two-way and call audio without Gemini
+// =========================================================================
+// The model runs in the browser (WebGPU when the computer has it). It is fetched
+// once (about 200 MB with WebGPU, 80 MB without) and then kept by the browser.
+
+const WHISPER_LIB = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1";
+const WHISPER_MODEL = "onnx-community/whisper-base";
+// app language code -> [Whisper's name for it, Whisper's language token]
+const WHISPER_LANGS = {
+  en: ["english", "en"], "zh-TW": ["chinese", "zh"], "zh-CN": ["chinese", "zh"], ja: ["japanese", "ja"], ko: ["korean", "ko"],
+  id: ["indonesian", "id"], ms: ["malay", "ms"], th: ["thai", "th"], vi: ["vietnamese", "vi"], fil: ["tagalog", "tl"],
+  hi: ["hindi", "hi"], ar: ["arabic", "ar"], es: ["spanish", "es"], pt: ["portuguese", "pt"], fr: ["french", "fr"],
+  de: ["german", "de"], it: ["italian", "it"], nl: ["dutch", "nl"], ru: ["russian", "ru"], tr: ["turkish", "tr"]
+};
+let whisperOn = false; // the user has installed the model (Profile › Offline packs)
+try {
+  whisperOn = localStorage.getItem("tr_whisper") === "1";
+} catch {}
+let whisper = null;
+let whisperLib = null;
+let whisperLoading = null;
+let whisperCtx = null;
+
+function loadWhisper(progress) {
+  if (whisper) return Promise.resolve(whisper);
+  if (!whisperLoading) {
+    whisperLoading = (async () => {
+      whisperLib = await import(WHISPER_LIB);
+      let adapter = null;
+      try {
+        adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null;
+      } catch {}
+      const device = adapter ? "webgpu" : "wasm";
+      const files = {};
+      whisper = await whisperLib.pipeline("automatic-speech-recognition", WHISPER_MODEL, {
+        device,
+        dtype: device === "webgpu" ? { encoder_model: "fp32", decoder_model_merged: "q4" } : "q8",
+        progress_callback(p) {
+          if (!progress || !p || !p.file || !p.total) return;
+          files[p.file] = [p.loaded || 0, p.total];
+          const all = Object.values(files);
+          progress(all.reduce((sum, f) => sum + f[0], 0) / Math.max(1, all.reduce((sum, f) => sum + f[1], 0)));
+        }
+      });
+      whisperOn = true;
+      try { localStorage.setItem("tr_whisper", "1"); } catch {}
+      return whisper;
+    })().catch((err) => {
+      whisperLoading = null;
+      throw err;
+    });
+  }
+  return whisperLoading;
+}
+
+// A recorded clip as the 16 kHz mono samples the model expects.
+async function clipTo16k(blob) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!whisperCtx) whisperCtx = new AudioCtx();
+  const audio = await whisperCtx.decodeAudioData(await blob.arrayBuffer());
+  const offline = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 16000)), 16000);
+  const node = offline.createBufferSource();
+  node.buffer = audio;
+  node.connect(offline.destination);
+  node.start();
+  return (await offline.startRendering()).getChannelData(0);
+}
+
+// Which of two languages a clip is in: the model's own first guess, limited to those two.
+async function whisperPick(asr, audio, a, b) {
+  const tokenA = WHISPER_LANGS[a.code][1];
+  const tokenB = WHISPER_LANGS[b.code][1];
+  if (tokenA === tokenB) return a;
+  try {
+    const id = (token) => asr.tokenizer.model.convert_tokens_to_ids([token])[0];
+    const features = await asr.processor(audio);
+    const start = new whisperLib.Tensor("int64", [BigInt(id("<|startoftranscript|>"))], [1, 1]);
+    const out = await asr.model({ input_features: features.input_features, decoder_input_ids: start });
+    const scores = out.logits.data;
+    return scores[id(`<|${tokenB}|>`)] > scores[id(`<|${tokenA}|>`)] ? b : a;
+  } catch {
+    return a;
+  }
+}
+
+// Things the model writes when it heard no real speech.
+function cleanWhisperText(text) {
+  const out = String(text || "")
+    .replace(/[\[(（【][^\])）】]{0,40}[\])）】]/g, " ") // [BLANK_AUDIO], (music), （字幕）
+    .replace(/\s+/g, " ")
+    .trim();
+  if (/^(thank you[.!]?|thanks for watching[.!]?|you[.!]?|bye[.!]?|[.…。!?！？\s]*)$/i.test(out)) return "";
+  if (/^(字幕|請不吝點贊|请不吝点赞|ご視聴ありがとうございました)/.test(out)) return "";
+  return out;
+}
+
+async function transcribeClipOnDevice(blob, fromLang, toLang, twoWay) {
+  const asr = await loadWhisper();
+  const left = fromLang.auto ? concreteSrc() : fromLang;
+  if (!WHISPER_LANGS[left.code] || !WHISPER_LANGS[toLang.code]) {
+    throw new Error("This language cannot be written down on the device.");
+  }
+  const audio = await clipTo16k(blob);
+  const spoken = twoWay || fromLang.auto ? await whisperPick(asr, audio, left, toLang) : left;
+  const heard = await asr(audio, { language: WHISPER_LANGS[spoken.code][0], task: "transcribe", chunk_length_s: 30 });
+  const transcript = cleanWhisperText(heard && heard.text);
+  if (!transcript) return { transcript: "", translation: "", language: spoken.code };
+  const target = spoken.code === left.code ? toLang : left;
+  const translation = await translateOnDevice(transcript, spoken, target, true);
+  if (translation === null) {
+    const missing = new Error("The translation pack for these languages is not on this device (Profile › Offline packs).");
+    missing.noPack = true;
+    throw missing;
+  }
+  return { transcript, translation, language: spoken.code, target: target.code, note: "" };
+}
 
 render();

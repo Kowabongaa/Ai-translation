@@ -36,6 +36,14 @@ Also on the device:
   lines of Live mode.
 - **Glossary** terms are also applied to on-device translations.
 - PDFs are read with pdf.js (`vendor/`, Apache-2.0).
+- **Two-way and call audio without Gemini**: Profile > Offline packs > "Speech model"
+  downloads Whisper (base, multilingual) once: about 200 MB on a computer with
+  WebGPU, about 80 MB otherwise. It comes from the Hugging Face hub and runs through
+  transformers.js (loaded from jsDelivr). With Gemini off (or Gemini use: Never),
+  Live's clips are then written down by that model, the language of each clip is
+  picked between the two chosen languages, and the device translator translates
+  them. It is a smaller model than Gemini: expect more misheard words, most of all
+  in Chinese and with background noise. It needs the translation pack for the pair.
 - **Photos without Gemini**: in Never mode, or when Gemini's limit is reached, the
   photo is read in the browser by Tesseract (`vendor/tesseract/`, Apache-2.0) and
   translated on the device. Each language needs a reading pack of 2 to 12 MB,
