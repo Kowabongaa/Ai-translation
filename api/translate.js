@@ -21,6 +21,7 @@ const BACKUP_MODELS = (process.env.GEMINI_BACKUPS || "gemini-3.5-flash-lite,gemm
 // refuses, the next one in the line answers, and the refusal is remembered so that
 // no time is spent asking that model again while it is still closed.
 const blockedUntil = new Map();
+const blockedWhy = new Map();   // the answer that closed it: 429, 404 or a server error
 
 function modelOpen(model) {
   return Date.now() >= (blockedUntil.get(model) || 0);
@@ -44,14 +45,41 @@ function closeModel(model, status, message) {
   } else if (status >= 500) {
     ms = 20 * 1000; // overloaded or unavailable just now
   }
-  if (ms) blockedUntil.set(model, Date.now() + ms);
+  if (ms) {
+    blockedUntil.set(model, Date.now() + ms);
+    blockedWhy.set(model, status);
+  }
 }
 
-// The line of models for one request: those still open first, in order of preference.
+// A backup model that took long over a short request a moment ago is asked after
+// the quicker ones for a few minutes: Google's speed differs from model to model
+// and from hour to hour.
+const slowUntil = new Map();
+const HEDGE_LINE_MS = 2500;           // silent this long: the next model is asked as well
+const SLOW_FOR_MS = 3 * 60 * 1000;     // and the silent one goes behind the others for this long
+
+function modelQuick(model) {
+  return Date.now() >= (slowUntil.get(model) || 0);
+}
+
+// The line of models for one request, in order of preference: the Gemini models that
+// are open and quick, then the open but slow, then those that were overloaded a moment
+// ago (that usually passes at once), then Gemma (slow, a last resort), then the models
+// whose allowance is used up.
 function modelLine(preferred, parts) {
   const hasMedia = parts.some((part) => part && part.inlineData);
-  const line = preferred.filter((name, n, all) => name && all.indexOf(name) === n && !(hasMedia && /^gemma/i.test(name)));
-  return [...line.filter(modelOpen), ...line.filter((name) => !modelOpen(name))].slice(0, 5);
+  const gemma = (name) => /^gemma/i.test(name);
+  const line = preferred.filter((name, n, all) => name && all.indexOf(name) === n && !(hasMedia && gemma(name)));
+  const open = line.filter(modelOpen);
+  const closed = line.filter((name) => !modelOpen(name));
+  const busy = closed.filter((name) => !gemma(name) && (blockedWhy.get(name) || 0) >= 500);
+  return [
+    ...open.filter((name) => !gemma(name) && modelQuick(name)),
+    ...open.filter((name) => !gemma(name) && !modelQuick(name)),
+    ...busy,
+    ...open.filter(gemma),
+    ...closed.filter((name) => !busy.includes(name))
+  ].slice(0, 5);
 }
 
 function geminiUrl(model) {
@@ -302,47 +330,119 @@ async function askGemini(apiKey, parts, options) {
   let data;
   const tries = [];
   const began = Date.now();
-  for (let round = 0; round < 2; round++) {
-  // Every model answered "overloaded", "unavailable" or too slowly. That often passes
-  // within a moment, so the line is gone through once more if there is time left.
-  if (round === 1 && (response.ok || response.status < 500 || Date.now() - began > 20000)) break;
-  if (round === 1) await new Promise((resolve) => setTimeout(resolve, 700));
-  for (let n = 0; n < models.length; n++) {
-    const model = models[n];
-    // A short job (a sentence, a few lines) should not wait long on one model while
-    // others stand ready: 10 seconds each, and the last in the line gets longer.
-    const shortJob = !parts.some((part) => part && part.inlineData) && parts.reduce((sum, part) => sum + String((part && part.text) || "").length, 0) < 4000;
+  // A short job (a sentence, a few lines) should not wait long on one model while
+  // others stand ready: 10 seconds each, and the last in the line gets longer.
+  const shortJob = !parts.some((part) => part && part.inlineData) && parts.reduce((sum, part) => sum + String((part && part.text) || "").length, 0) < 4000;
+  const hedged = shortJob && !(options && options.timeoutMs) && models.length > 1;
+
+  // One model asked once: what it answered, and how long it took.
+  const tryOne = async (model, n) => {
     const wait = options && options.timeoutMs ? (n === 0 ? options.timeoutMs : options.timeoutMs + 6000) : shortJob ? (n < models.length - 1 ? 10000 : 22000) : 0;
     const limits = wait || (options && options.maxTokens) ? { timeoutMs: wait, maxTokens: options && options.maxTokens } : null;
     const startedAt = Date.now();
     // Gemma models take neither a thinking level nor JSON mode: the prompt alone asks for JSON
     const plain = /^gemma/i.test(model);
     const asked = plain && asJson ? [...parts, { text: "\n\nAnswer with the JSON only: no explanation and no reasoning before or after it." }] : parts;
-    ({ response, data } = await callGemini(apiKey, model, asked, !plain, plain ? false : asJson, options && options.thinking, limits));
+    let answer = await callGemini(apiKey, model, asked, !plain, plain ? false : asJson, options && options.thinking, limits);
 
     // A model that does not take a thinking level, or JSON mode, rejects the setting:
     // ask again without it rather than failing the translation.
-    let message = (data && data.error && data.error.message) || "";
-    if (response.status === 400 && /thinking/i.test(message)) {
-      ({ response, data } = await callGemini(apiKey, model, parts, false, asJson, undefined, limits));
-      message = (data && data.error && data.error.message) || "";
+    let message = (answer.data && answer.data.error && answer.data.error.message) || "";
+    if (answer.response.status === 400 && /thinking/i.test(message)) {
+      answer = await callGemini(apiKey, model, parts, false, asJson, undefined, limits);
+      message = (answer.data && answer.data.error && answer.data.error.message) || "";
     }
-    if (response.status === 400 && /json|mime/i.test(message)) {
-      ({ response, data } = await callGemini(apiKey, model, parts, false, false, undefined, limits));
-      message = (data && data.error && data.error.message) || "";
+    if (answer.response.status === 400 && /json|mime/i.test(message)) {
+      answer = await callGemini(apiKey, model, parts, false, false, undefined, limits);
+      message = (answer.data && answer.data.error && answer.data.error.message) || "";
     }
-    // which model was tried, what it answered and how long it took
-    tries.push({ model, status: response.status, ms: Date.now() - startedAt });
-    if (options && options.info) {
-      options.info.model = model;
-      options.info.tries = tries;
+    const took = Date.now() - startedAt;
+    tries.push({ model, status: answer.response.status, ms: took });
+    if (answer.response.ok) {
+      if (shortJob && model !== MAIN_MODEL) {
+        if (took > HEDGE_LINE_MS) slowUntil.set(model, Date.now() + SLOW_FOR_MS);
+        else slowUntil.delete(model);
+      }
+    } else {
+      closeModel(model, answer.response.status, message);
     }
-    if (response.ok) break;
-    closeModel(model, response.status, message);
-    // refused, missing, too slow or overloaded: the next model in the line answers
-    if (response.status === 429 || response.status === 404 || response.status >= 500) continue;
-    break;
+    return { response: answer.response, data: answer.data, model };
+  };
+  // refused, missing, too slow or overloaded: the next model in the line answers
+  const worthNext = (status) => status === 429 || status === 404 || status >= 500;
+
+  // Short jobs: the models are asked one after the other, but when a backup model
+  // is still silent after HEDGE_LINE_MS the next one is asked as well, and whichever
+  // answers first is used. The main model is given its time: its answer is the better one.
+  const raceLine = () =>
+    new Promise((resolve) => {
+      let next = 0;
+      let running = 0;
+      let done = false;
+      let timer = null;
+      let last = null;
+      const finish = (result) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+      const start = () => {
+        clearTimeout(timer);
+        if (done || next >= models.length) return;
+        const n = next++;
+        const model = models[n];
+        running += 1;
+        tryOne(model, n).then(
+          (result) => {
+            running -= 1;
+            if (done) return;
+            if (result.response.ok) return finish(result);
+            last = result;
+            if (worthNext(result.response.status) && next < models.length) start();
+            else if (!running) finish(last);
+          },
+          (err) => {
+            running -= 1;
+            if (done) return;
+            last = last || { response: { ok: false, status: 502 }, data: { error: { message: String((err && err.message) || "Gemini request failed") } }, model };
+            if (next < models.length) start();
+            else if (!running) finish(last);
+          }
+        );
+        if (next < models.length && model !== MAIN_MODEL) {
+          timer = setTimeout(() => {
+            if (done) return;
+            slowUntil.set(model, Date.now() + SLOW_FOR_MS);
+            if (running < 2) start();
+          }, HEDGE_LINE_MS);
+        }
+      };
+      start();
+    });
+
+  let winner = "";
+  for (let round = 0; round < 2; round++) {
+    // Every model answered "overloaded", "unavailable" or too slowly. That often passes
+    // within a moment, so the line is gone through once more if there is time left.
+    if (round === 1 && (response.ok || response.status < 500 || Date.now() - began > 20000)) break;
+    if (round === 1) await new Promise((resolve) => setTimeout(resolve, 700));
+    if (hedged) {
+      const result = await raceLine();
+      ({ response, data } = result);
+      winner = result.model;
+    } else {
+      for (let n = 0; n < models.length; n++) {
+        const result = await tryOne(models[n], n);
+        ({ response, data } = result);
+        winner = result.model;
+        if (response.ok || !worthNext(response.status)) break;
+      }
+    }
   }
+  if (options && options.info) {
+    options.info.model = winner;
+    options.info.tries = tries.slice();
   }
 
   if (!response.ok) {

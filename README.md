@@ -278,6 +278,13 @@ daily one). Live phrases start with the lighter models. Gemma models are used
 for text only, without JSON mode or a thinking level. Mode `models` lists the
 models the key can use.
 
+For a short request (a sentence, a few live phrases), a backup model that is
+still silent after 2.5 seconds does not hold up the answer: the next model is
+asked as well and whichever answers first is used. The silent one is asked after
+the others for the next three minutes. The main model is not raced like this,
+because its answer is the better one; when it is slow, the app shows a quick
+draft instead. Gemma stays the last resort.
+
 ## Slow answers, and double-checking
 
 Gemini's response time changes a lot from minute to minute (measured on one
