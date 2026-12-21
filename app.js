@@ -4489,7 +4489,7 @@ function renderMarkdownInto(holder, markdown) {
 async function pdfToText(file) {
   const pdfjs = await import("./vendor/pdf.min.mjs");
   pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.min.mjs", location.href).href;
-  const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), ...PDF_EXTRAS }).promise;
   const cjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
   const join = (a, b) => (!a ? b : cjk.test(a[a.length - 1]) || cjk.test(b[0] || "") || a.endsWith("-") ? a + b : a + " " + b);
   const paragraphs = [];
@@ -4569,8 +4569,9 @@ async function translateDocOnDevice(text, from, to, job) {
 }
 
 // Which languages a document goes between when it is translated on the device.
-async function devicePairFor(sample, wait) {
+async function devicePairFor(sample, wait, turn) {
   if (geminiUse === "polish" || !("Translator" in self)) return null;
+  if (turn && turn.swapped) return (await getDeviceTranslator(turn.from, turn.to, wait)) ? turn : null;
   let from = src;
   if (src.auto) {
     from = await detectOnDevice(sample.slice(0, 600));
@@ -4585,10 +4586,22 @@ async function devicePairFor(sample, wait) {
 
 // Translates a list of paragraphs or lines one for one: on the device when it can,
 // otherwise through Gemini in batches that come back with the same number of lines.
+let docTarget = null; // the language the open file was translated into
+
+// A file that is already in the language on the right is translated into the one on
+// the left (a Chinese file with English → Chinese chosen comes back in English).
+function fileDirection(sample) {
+  if (!src.auto && guessLanguageByScript(sample) === dst.code) return { from: dst, to: src, swapped: true };
+  return { from: src, to: dst, swapped: false };
+}
+
 async function translateUnits(texts, job) {
   const out = new Array(texts.length).fill("");
   if (!texts.length) return out;
-  const pair = await devicePairFor(texts.slice(0, 8).join(" "), geminiUse === "never");
+  const sample = [...texts].sort((a, b) => b.length - a.length).slice(0, 12).join(" ");
+  const turn = fileDirection(sample);
+  docTarget = turn.to;
+  const pair = await devicePairFor(sample, geminiUse === "never", turn);
   if (pair) {
     for (let n = 0; n < texts.length; n++) {
       if (job !== docJob) return null;
@@ -4604,7 +4617,7 @@ async function translateUnits(texts, job) {
   if (texts.join("").length > DOC_MAX_CHARS) {
     throw new Error(`That document is too long (${Math.round(texts.join("").length / 1000)}k characters; the limit is ${DOC_MAX_CHARS / 1000}k). Split it and try again.`);
   }
-  const base = { mode: "lines", from: src.code, to: dst.code, tone };
+  const base = { mode: "lines", from: turn.from.code, to: turn.to.code, tone };
   // one request, or the same lines in two halves if the count came back wrong
   const ask = async (from, to) => {
     if (job !== docJob) return;
@@ -4631,7 +4644,7 @@ async function translateUnits(texts, job) {
       size += texts[end].length;
       end += 1;
     }
-    $("docStatus").textContent = `Translating into ${dst.name}… ${Math.round((start / texts.length) * 100)}%`;
+    $("docStatus").textContent = `Translating into ${turn.to.name}… ${Math.round((start / texts.length) * 100)}%`;
     await ask(start, end);
     start = end;
   }
@@ -4779,11 +4792,59 @@ function spreadOverRuns(text, lengths) {
 
 // ---- PDF: same pages, translated text in the same places -----------------------
 const PDF_SCALE = 2;      // pages are redrawn at twice their size, for sharp text
+// Many Chinese, Japanese and Korean PDFs name a standard character map or font and
+// do not carry it; without these two folders their text cannot be read or drawn.
+const PDF_EXTRAS = {
+  cMapUrl: new URL("./vendor/cmaps/", location.href).href,
+  cMapPacked: true,
+  standardFontDataUrl: new URL("./vendor/standard_fonts/", location.href).href
+};
 const PDF_MAX_PAGES = 40;
 const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
 
 // The pieces of text on a page, grouped into blocks (a paragraph, a heading, a table cell).
-function pdfBlocks(items, viewport, util) {
+// The start of a list item: a bullet, "1.", "(a)", "一、" and the like.
+const LIST_MARK_RE = /^\s*(?:[•●○■□▪◦·‣⁃*\uf0b7\uf0a7\uf0d8]\s*|[-–—]\s+|\(?\d{1,3}[.)]\s+|\d{1,3}、|\(?[a-zA-Z][.)]\s+|[（(]?[一二三四五六七八九十]{1,3}[)）、.．]|[①-⑳])/;
+
+// Looks at a small picture of the page: is there a ruled line, or a change of
+// background colour, between two lines of text (as between two rows of a table)?
+function pageProbe(image, ratio) {
+  const { data, width, height } = image;
+  const at = (x, y) => {
+    const col = Math.min(width - 1, Math.max(0, Math.round(x * ratio)));
+    const row = Math.min(height - 1, Math.max(0, Math.round(y * ratio)));
+    return (row * width + col) * 4;
+  };
+  const STEPS = 24;
+  // (x0..x1: the two lines' extent; base and size: the upper line; nextTop: where the lower line's letters begin)
+  return (x0, x1, base, size, nextTop) => {
+    // the background behind the upper line: the commonest colour across it
+    const tally = new Map();
+    [0.25, 0.5, 0.75].forEach((up) => {
+      for (let k = 0; k <= STEPS; k++) {
+        const i = at(x0 + ((x1 - x0) * k) / STEPS, base - size * up);
+        const key = ((data[i] >> 3) << 10) | ((data[i + 1] >> 3) << 5) | (data[i + 2] >> 3);
+        const seen = tally.get(key);
+        if (seen) seen.n += 1;
+        else tally.set(key, { n: 1, i });
+      }
+    });
+    const back = [...tally.values()].sort((a, b) => b.n - a.n)[0].i;
+    const from = Math.round((base + size * 0.05) * ratio);
+    const to = Math.max(from, Math.round(nextTop * ratio));
+    for (let row = from; row <= to; row++) {
+      let changed = 0;
+      for (let k = 0; k <= STEPS; k++) {
+        const i = at(x0 + ((x1 - x0) * k) / STEPS, row / ratio);
+        if (Math.abs(data[i] - data[back]) + Math.abs(data[i + 1] - data[back + 1]) + Math.abs(data[i + 2] - data[back + 2]) > 30) changed++;
+      }
+      if (changed >= (STEPS + 1) * 0.7) return true;
+    }
+    return false;
+  };
+}
+
+function pdfBlocks(items, viewport, util, ruleBetween) {
   const runs = [];
   items.forEach((item) => {
     if (typeof item.str !== "string" || !item.str.trim()) return;
@@ -4801,7 +4862,7 @@ function pdfBlocks(items, viewport, util) {
     const sameLine = last && Math.abs(last.base - run.base) <= Math.min(last.size, run.size) * 0.45;
     const gap = last ? run.x - (last.x + last.w) : 0;
     if (sameLine && gap < last.size * 1.2 && gap > -last.size * 0.6 && Math.abs(last.size - run.size) < last.size * 0.2) {
-      const spaced = gap > last.size * 0.18 && !/\s$/.test(last.str) && !/^\s/.test(run.str);
+      const spaced = gap > last.size * 0.18 && !/\s$/.test(last.str) && !/^\s/.test(run.str) && !(CJK_RE.test(last.str.slice(-1)) && CJK_RE.test(run.str[0]));
       last.str += (spaced ? " " : "") + run.str;
       last.w = run.x + run.w - last.x;
     } else {
@@ -4810,17 +4871,36 @@ function pdfBlocks(items, viewport, util) {
   });
   // 2. lines stacked under each other with the same left edge and size: one block
   const blocks = [];
+  // a line that follows a bullet drawn on its own starts a list item
   segments.forEach((seg) => {
-    const home = blocks.find((b) => {
+    seg.item = LIST_MARK_RE.test(seg.str) || segments.some((mark) => {
+      const gap = seg.x - (mark.x + mark.w);
+      return mark !== seg && Math.abs(mark.base - seg.base) < seg.size * 0.3 && gap > 0 && gap < seg.size * 4 &&
+        mark.str.trim().length <= 3 && (!/\p{L}/u.test(mark.str) || LIST_MARK_RE.test(mark.str + " "));
+    });
+  });
+  segments.forEach((seg) => {
+    const home = seg.item ? null : blocks.find((b) => {
       const drop = seg.base - b.lastBase;
-      return (
+      if (!(
         Math.abs(seg.size - b.size) < b.size * 0.15 &&
         drop > b.size * 0.7 && drop < b.size * 1.75 &&
         seg.x > b.x - b.size * 1.5 && seg.x < b.x + b.size * 3 &&
         seg.x < b.x + b.w
-      );
+      )) return false;
+      // the same spacing as the lines already in the block
+      if (b.pitch && Math.abs(drop - b.pitch) > b.pitch * 0.2) return false;
+      // the line above stopped early although this line's first word would have fitted: a new paragraph, row or entry
+      const firstWord = CJK_RE.test(seg.str[0]) ? seg.size * 2.5 : Math.min(seg.w, ((seg.str.trim().split(/\s+/)[0] || "").length + 1) * seg.size * 0.5);
+      if (b.lastW + firstWord < Math.max(b.maxW, seg.w) * 0.97) return false;
+      // a ruled line or a change of background between them: two rows of a table
+      if (ruleBetween && ruleBetween(Math.min(b.x, seg.x), Math.max(b.x + b.w, seg.x + seg.w), b.lastBase, b.size, seg.base - seg.size * 0.78)) return false;
+      return true;
     });
     if (home) {
+      if (!home.pitch) home.pitch = seg.base - home.lastBase;
+      home.lastW = seg.w;
+      home.maxW = Math.max(home.maxW, seg.w);
       const joinNoSpace = CJK_RE.test(home.text.slice(-1)) || CJK_RE.test(seg.str[0]) || home.text.endsWith("-");
       home.text += (joinNoSpace ? "" : " ") + seg.str.trim();
       home.w = Math.max(home.x + home.w, seg.x + seg.w) - Math.min(home.x, seg.x);
@@ -4828,13 +4908,16 @@ function pdfBlocks(items, viewport, util) {
       home.lastBase = seg.base;
       home.lines += 1;
     } else {
-      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, size: seg.size, text: seg.str.trim(), lines: 1, font: seg.font });
+      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, lastW: seg.w, maxW: seg.w, size: seg.size, text: seg.str.trim(), lines: 1, font: seg.font });
     }
   });
   blocks.forEach((b) => {
     b.bottom = b.lastBase + b.size * 0.32;
   });
-  return blocks.filter((b) => /\p{L}/u.test(b.text));
+  blocks.forEach((b) => {
+    b.keep = !/\p{L}/u.test(b.text); // numbers and symbols only: left exactly as printed
+  });
+  return blocks;
 }
 
 function wrapForCanvas(ctx, text, width) {
@@ -4860,9 +4943,16 @@ function paintBlock(ctx, block, text, roomRight, centred) {
   const top = Math.max(0, Math.floor(block.top - pad));
   const width = Math.ceil(block.w + pad * 2);
   const height = Math.ceil(block.bottom - block.top + pad * 2);
-  // paper colour: just outside the block; ink colour: the pixel in it that differs most
-  const paper = ctx.getImageData(Math.max(0, left - 2), Math.max(0, top - 2), 1, 1).data;
-  const sample = ctx.getImageData(left, top, Math.min(width, 260), Math.min(height, Math.ceil(block.size * 1.3))).data;
+  // paper colour: the commonest colour in the block; ink colour: the pixel that differs most from it
+  const sample = ctx.getImageData(left, top, Math.min(width, 320), Math.min(height, Math.ceil(block.size * 1.3))).data;
+  const tally = new Map();
+  for (let i = 0; i < sample.length; i += 12) {
+    const key = ((sample[i] >> 3) << 10) | ((sample[i + 1] >> 3) << 5) | (sample[i + 2] >> 3);
+    const seen = tally.get(key);
+    if (seen) seen.n += 1;
+    else tally.set(key, { n: 1, rgb: [sample[i], sample[i + 1], sample[i + 2]] });
+  }
+  const paper = [...tally.values()].sort((a, b) => b.n - a.n)[0].rgb;
   let ink = [20, 20, 20];
   let far = 0;
   for (let i = 0; i < sample.length; i += 16) {
@@ -4872,10 +4962,61 @@ function paintBlock(ctx, block, text, roomRight, centred) {
       ink = [sample[i], sample[i + 1], sample[i + 2]];
     }
   }
+  // the patch that hides the original text stops short of a ruled line above or below it
+  let eraseTop = top;
+  let eraseBottom = Math.min(ctx.canvas.height, top + height);
+  if (width > 4 && height > 4) {
+    const area = ctx.getImageData(left, top, Math.min(width, ctx.canvas.width - left), eraseBottom - top);
+    const ruled = (row) => {
+      let off = 0;
+      let all = 0;
+      for (let col = 0; col < area.width; col += 2) {
+        const i = (row * area.width + col) * 4;
+        all++;
+        if (Math.abs(area.data[i] - paper[0]) + Math.abs(area.data[i + 1] - paper[1]) + Math.abs(area.data[i + 2] - paper[2]) > 48) off++;
+      }
+      return off >= all * 0.85;
+    };
+    const firstBase = Math.round(block.top + block.size * 0.95 - top);
+    const lastBase = Math.round(block.lastBase - top);
+    for (let row = Math.min(area.height - 1, lastBase + Math.round(block.size * 0.1)); row < area.height; row++) {
+      if (ruled(row)) {
+        eraseBottom = top + row;
+        break;
+      }
+    }
+    for (let row = Math.max(0, firstBase - Math.round(block.size * 0.8)); row >= 0; row--) {
+      if (ruled(row)) {
+        eraseTop = top + row + 1;
+        break;
+      }
+    }
+  }
   ctx.fillStyle = `rgb(${paper[0]}, ${paper[1]}, ${paper[2]})`;
-  ctx.fillRect(left, top, width, height);
-  // a one-line block may run on to the right as far as there is room; a paragraph keeps its width
-  const room = centred ? Math.max(block.w, ctx.canvas.width * 0.84) : block.lines === 1 ? Math.max(block.w, roomRight) : block.w;
+  ctx.fillRect(left, eraseTop, width, eraseBottom - eraseTop);
+  // a one-line block may run on to the right as far as there is room (up to the next
+  // ruled line, such as the edge of a table cell); a paragraph keeps its width
+  let clear = roomRight;
+  if (!centred && block.lines === 1 && roomRight > block.w + 6) {
+    const startX = Math.ceil(block.x + block.w + 3);
+    const span = Math.floor(Math.min(block.x + roomRight, ctx.canvas.width - 1) - startX);
+    const rows = Math.max(2, Math.ceil(block.bottom - block.top));
+    if (span > 2) {
+      const strip = ctx.getImageData(startX, Math.max(0, Math.floor(block.top)), span, rows).data;
+      for (let dx = 0; dx < span; dx++) {
+        let off = 0;
+        for (let dy = 0; dy < rows; dy += 2) {
+          const i = (dy * span + dx) * 4;
+          if (Math.abs(strip[i] - paper[0]) + Math.abs(strip[i + 1] - paper[1]) + Math.abs(strip[i + 2] - paper[2]) > 48) off++;
+        }
+        if (off >= Math.ceil(rows / 2) * 0.8) {
+          clear = startX + dx - block.x - block.size * 0.25;
+          break;
+        }
+      }
+    }
+  }
+  const room = centred ? Math.max(block.w, ctx.canvas.width * 0.84) : block.lines === 1 ? Math.max(block.w, clear) : block.w;
   let size = block.size;
   let lines = [];
   for (let attempt = 0; attempt < 12; attempt++) {
@@ -4944,17 +5085,33 @@ async function translatePdfKeepingLayout(file, job) {
   try {
     pdfjs = await import("./vendor/pdf.min.mjs");
     pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.min.mjs", location.href).href;
-    doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), ...PDF_EXTRAS }).promise;
     if (doc.numPages > PDF_MAX_PAGES) return false;
     for (let n = 1; n <= doc.numPages; n++) {
       const page = await doc.getPage(n);
       const viewport = page.getViewport({ scale: PDF_SCALE });
-      layouts.push({ page, viewport, blocks: pdfBlocks((await page.getTextContent()).items, viewport, pdfjs.Util) });
+      let probe = null;
+      try {
+        const small = viewport;
+        const sketch = document.createElement("canvas");
+        sketch.width = Math.ceil(small.width);
+        sketch.height = Math.ceil(small.height);
+        const pen = sketch.getContext("2d", { willReadFrequently: true });
+        pen.fillStyle = "#fff";
+        pen.fillRect(0, 0, sketch.width, sketch.height);
+        await page.render({ canvasContext: pen, viewport: small }).promise;
+        probe = pageProbe(pen.getImageData(0, 0, sketch.width, sketch.height), 1);
+        sketch.width = 1;
+      } catch {
+        /* no picture: lines are grouped by their spacing alone */
+      }
+      $("docStatus").textContent = `Reading page ${n} of ${doc.numPages}…`;
+      layouts.push({ page, viewport, blocks: pdfBlocks((await page.getTextContent()).items, viewport, pdfjs.Util, probe) });
     }
   } catch {
     return false;
   }
-  const blocks = layouts.flatMap((layout) => layout.blocks);
+  const blocks = layouts.flatMap((layout) => layout.blocks).filter((b) => !b.keep);
   if (blocks.length < 1 || blocks.reduce((sum, b) => sum + b.text.length, 0) < 20) return false;
   const translated = await translateUnits(blocks.map((b) => b.text), job);
   if (!translated) return false;
@@ -4974,7 +5131,7 @@ async function translatePdfKeepingLayout(file, job) {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     await page.render({ canvasContext: ctx, viewport }).promise;
     const leftEdge = Math.min(...here.map((b) => b.x));
-    here.forEach((block) => {
+    here.filter((b) => !b.keep).forEach((block) => {
       // bold and italic come from the name of the font the block starts with
       try {
         const face = block.font && page.commonObjs.has(block.font) ? page.commonObjs.get(block.font) : null;
@@ -5251,7 +5408,7 @@ $("docCopy").onclick = () => {
   );
 };
 $("docDownload").onclick = () => {
-  const name = `${docName} (${dst.name}).${docExt}`;
+  const name = `${docName} (${(docBlob && docTarget ? docTarget : dst).name}).${docExt}`;
   if (!docBlob) {
     downloadText(docResult, name);
     return;

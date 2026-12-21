@@ -92,6 +92,14 @@ interface live in `prefs.js`.
     the layout stay (up to 40 pages). The text in the result is part of the page
     picture, so it cannot be selected or searched; fonts become the device's own
     font. A scanned PDF (no real text) comes back as text with headings and lists.
+    Table rows, list items and paragraphs are told apart by their spacing, bullets
+    and ruled lines. `vendor/cmaps` and `vendor/standard_fonts` (from pdf.js) are
+    needed for Chinese, Japanese and Korean PDFs that do not carry their own fonts.
+  - **Either direction.** A file that is already in the language on the right is
+    translated into the language on the left, so with English → Chinese chosen a
+    Chinese file comes back in English (when the two languages are written
+    differently).
+  - `samples/` has one English and one Chinese PDF to try.
   - Through Gemini a document can be up to 120,000 characters (a PDF 3 MB); on the
     device there is no limit. Results can also be copied or saved as a PDF.
 
