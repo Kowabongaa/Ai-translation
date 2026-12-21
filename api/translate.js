@@ -420,6 +420,21 @@ module.exports = async function handler(req, res) {
     return send(res, 200, { ok: true, passcode: Boolean(PASSCODE) });
   }
 
+  // Which models this key can use for text (names only): helps to choose backups.
+  if (body.mode === "models") {
+    try {
+      const listed = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=300", { headers: { "x-goog-api-key": apiKey } });
+      const found = await listed.json();
+      return send(res, 200, {
+        models: ((found && found.models) || [])
+          .filter((m) => (m.supportedGenerationMethods || []).includes("generateContent"))
+          .map((m) => String(m.name || "").replace(/^models\//, ""))
+      });
+    } catch {
+      return send(res, 502, { error: "Could not list the models." });
+    }
+  }
+
   // Streaming: hand the browser a short-lived token locked to one target language.
   if (body.mode === "token") {
     if (!LANGUAGES[body.to]) {
