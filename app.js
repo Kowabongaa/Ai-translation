@@ -4925,6 +4925,11 @@ function wrapForCanvas(ctx, text, width) {
   const lines = [];
   let line = "";
   tokens.forEach((token) => {
+    // a line never starts with a closing mark such as "。" or "，": it stays with the line above
+    if (line && /^[，。、；：！？）」』】〉》”’％%,.;:!?)\]]/.test(token)) {
+      line += token;
+      return;
+    }
     if (line && ctx.measureText((line + token).trimEnd()).width > width) {
       lines.push(line.trimEnd());
       line = token.trimStart();
@@ -5142,7 +5147,7 @@ async function translatePdfKeepingLayout(file, job) {
         /* the font is not known: plain text */
       }
       // a single line sitting in the middle of the page, away from the left margin: a centred title
-      const centred = block.lines === 1 && Math.abs(block.x + block.w / 2 - canvas.width / 2) < canvas.width * 0.015 && block.x > leftEdge + block.size * 2;
+      const centred = block.lines === 1 && Math.abs(block.x + block.w / 2 - canvas.width / 2) < canvas.width * 0.015 && block.x > leftEdge + block.size * 0.5;
       // how far a one-line block may extend: up to the next block on its right, or the margin
       let limit = canvas.width - block.x - canvas.width * 0.04;
       here.forEach((other) => {
