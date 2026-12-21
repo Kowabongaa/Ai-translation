@@ -261,6 +261,7 @@ async function askGemini(apiKey, parts, options) {
     if (n === models.length - 1) break;
     if (response.status === 404) continue; // this key does not have that model
     if (response.status === 504 && limits) continue; // too slow: the other model gets the rest of the time
+    if (options && options.liteFirst && !response.ok) continue; // the quick model failed: the main one answers
     if (response.status === 429 && !live) {
       // allowance used up: the other model keeps Translate working
       if (models[n] === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
@@ -990,7 +991,19 @@ Text to translate:
 """${text}"""`;
       // a little reasoning before answering: fewer dropped or shifted details than answering at once
       const autoInfo = {};
-      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], fastDraft ? { liteFirst: true, info: autoInfo } : { thinking: "LOW", info: autoInfo });
+      let autoTextRaw;
+      if (fastDraft) {
+        try {
+          autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { liteFirst: true, info: autoInfo });
+        } catch (fastError) {
+          // the quick route failed: the usual one answers instead
+          if (fastError && fastError.upstreamStatus === 429) throw fastError;
+          autoInfo.fastError = String((fastError && fastError.message) || "").slice(0, 200);
+          autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
+        }
+      } else {
+        autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { thinking: "LOW", info: autoInfo });
+      }
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
@@ -1017,7 +1030,7 @@ Text to translate:
         language: autoParsed.language === to ? to : from,
         translation: String(autoParsed.translation || autoTextRaw),
         note: String(autoParsed.note || ""),
-        ...(body.debug === true ? { debug: autoInfo.tries || [] } : {})
+        ...(body.debug === true ? { debug: autoInfo.tries || [], fastError: autoInfo.fastError || "" } : {})
       });
     }
 
