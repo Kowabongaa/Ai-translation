@@ -104,7 +104,28 @@ const LANGUAGES = {
 
 // Said in every translation prompt: natural wording is welcome, changed meaning is not.
 const ACCURACY_RULE =
-  "Accuracy comes first: the translation must say exactly what the source says, with every detail kept (names, numbers, times, who does what) and nothing added, left out or replaced by a near-synonym with a different meaning. Within that limit, use the wording a native speaker would choose, and translate idioms by their meaning, not word for word. When the target is Traditional Chinese, use the vocabulary of Taiwan.";
+  "Accuracy comes first: the translation must say exactly what the source says, with every detail kept (names, numbers, times, who does what) and nothing added, left out or replaced by a near-synonym with a different meaning. Within that limit, use the wording a native speaker would choose, and translate idioms by their meaning, not word for word. Keep the register of the source: a formal or business sentence stays formal and businesslike with the standard business terms, a casual one stays casual; do not add idioms, slang or emphasis that the source does not have. When the target is Traditional Chinese, use the vocabulary of Taiwan.";
+
+// Glossary lines ("term = translation", or a bare name to keep) that apply to this
+// text but were not honoured in the translation: [what the source has, what must appear].
+function missedTerms(glossary, source, translation) {
+  const has = (hay, needle) => hay.toLowerCase().includes(needle.toLowerCase());
+  const out = [];
+  String(glossary || "")
+    .split("\n")
+    .forEach((line) => {
+      const at = line.indexOf("=");
+      const term = (at < 0 ? line : line.slice(0, at)).trim();
+      const meaning = at < 0 ? "" : line.slice(at + 1).trim();
+      if (!term) return;
+      if (has(source, term)) {
+        if (!has(translation, meaning || term)) out.push([term, meaning || term]);
+      } else if (meaning && has(source, meaning) && !has(translation, term)) {
+        out.push([meaning, term]);
+      }
+    });
+  return out.slice(0, 12);
+}
 
 const TONE_GUIDES = {
   natural: "natural, idiomatic, everyday conversational phrasing",
@@ -815,12 +836,28 @@ Return strictly valid JSON with keys:
 
 Text to translate:
 """${text}"""`;
-      const autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }]);
+      let autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }]);
       let autoParsed;
       try {
         autoParsed = parseModelJson(autoTextRaw);
       } catch {
         autoParsed = { translation: autoTextRaw, note: "" };
+      }
+      // The glossary is not a suggestion: if a term was missed, ask once more, naming it.
+      const missed = missedTerms(glossary, text, String(autoParsed.translation || ""));
+      if (missed.length) {
+        try {
+          const again = await askGemini(apiKey, [
+            {
+              text: `${autoTextPrompt}\n\nMandatory: in the translation, ${missed.map(([a, b]) => `"${a}" must appear as "${b}"`).join("; ")}.`
+            }
+          ]);
+          const fixed = parseModelJson(again);
+          if (fixed && fixed.translation && missedTerms(glossary, text, String(fixed.translation)).length < missed.length) {
+            autoParsed = fixed;
+            autoTextRaw = again;
+          }
+        } catch {}
       }
       return send(res, 200, {
         language: autoParsed.language === to ? to : from,
