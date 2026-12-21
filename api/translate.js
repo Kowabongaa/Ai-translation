@@ -261,7 +261,7 @@ async function askGemini(apiKey, parts, options) {
     if (n === models.length - 1) break;
     if (response.status === 404) continue; // this key does not have that model
     if (response.status === 504 && limits) continue; // too slow: the other model gets the rest of the time
-    if (options && options.liteFirst && !response.ok) continue; // the quick model failed: the main one answers
+    if (response.status >= 500) continue; // overloaded or unavailable: the other model answers
     if (response.status === 429 && !live) {
       // allowance used up: the other model keeps Translate working
       if (models[n] === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
@@ -291,6 +291,72 @@ async function askGemini(apiKey, parts, options) {
     throw error;
   }
   return text;
+}
+
+// The quick draft. The lighter model is asked first; if it has not answered within
+// HEDGE_MS, or it fails, the main model is asked as well, and whichever answers
+// first is used. Google's response times vary a lot from minute to minute, and this
+// keeps one slow or unavailable model from holding up the translation.
+const HEDGE_MS = 1200;
+
+async function askGeminiQuick(apiKey, parts, info) {
+  const order = [LIVE_MODEL, MAIN_MODEL].filter((name, n, all) => all.indexOf(name) === n);
+  const attempt = async (model) => {
+    const startedAt = Date.now();
+    let { response, data } = await callGemini(apiKey, model, parts, true, true, undefined, { timeoutMs: 25000 });
+    const message = (data && data.error && data.error.message) || "";
+    if (response.status === 400 && /thinking/i.test(message)) {
+      ({ response, data } = await callGemini(apiKey, model, parts, false, true, undefined, { timeoutMs: 25000 }));
+    }
+    if (info) (info.tries = info.tries || []).push({ model, status: response.status, ms: Date.now() - startedAt });
+    if (response.status === 429 && model === MAIN_MODEL) mainBlockedUntil = Date.now() + 10 * 60 * 1000;
+    const candidate = data && data.candidates && data.candidates[0];
+    const text = ((candidate && candidate.content && candidate.content.parts) || [])
+      .map((part) => part.text || "")
+      .join("")
+      .trim();
+    if (!response.ok || !text) {
+      const error = new Error(message || "Gemini request failed");
+      error.upstreamStatus = response.ok ? 502 : response.status;
+      throw error;
+    }
+    return text;
+  };
+  if (order.length < 2) return attempt(order[0]);
+  return new Promise((resolve, reject) => {
+    let running = 0;
+    let settled = false;
+    let secondStarted = false;
+    let timer = null;
+    const run = (model) => {
+      running += 1;
+      attempt(model).then(
+        (text) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(text);
+        },
+        (error) => {
+          running -= 1;
+          if (settled) return;
+          if (!secondStarted) startSecond();
+          else if (running === 0) {
+            settled = true;
+            reject(error);
+          }
+        }
+      );
+    };
+    const startSecond = () => {
+      if (secondStarted) return;
+      secondStarted = true;
+      clearTimeout(timer);
+      run(order[1]);
+    };
+    timer = setTimeout(startSecond, HEDGE_MS);
+    run(order[0]);
+  });
 }
 
 module.exports = async function handler(req, res) {
@@ -994,7 +1060,7 @@ Text to translate:
       let autoTextRaw;
       if (fastDraft) {
         try {
-          autoTextRaw = await askGemini(apiKey, [{ text: autoTextPrompt }], { liteFirst: true, info: autoInfo });
+          autoTextRaw = await askGeminiQuick(apiKey, [{ text: autoTextPrompt }], autoInfo);
         } catch (fastError) {
           // the quick route failed: the usual one answers instead
           if (fastError && fastError.upstreamStatus === 429) throw fastError;
