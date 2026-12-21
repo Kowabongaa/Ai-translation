@@ -4777,6 +4777,227 @@ function spreadOverRuns(text, lengths) {
   return filled;
 }
 
+// ---- PDF: same pages, translated text in the same places -----------------------
+const PDF_SCALE = 2;      // pages are redrawn at twice their size, for sharp text
+const PDF_MAX_PAGES = 40;
+const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+
+// The pieces of text on a page, grouped into blocks (a paragraph, a heading, a table cell).
+function pdfBlocks(items, viewport, util) {
+  const runs = [];
+  items.forEach((item) => {
+    if (typeof item.str !== "string" || !item.str.trim()) return;
+    const m = util.transform(viewport.transform, item.transform);
+    if (Math.abs(m[1]) > 0.05 || Math.abs(m[2]) > 0.05) return; // rotated text is left as it is
+    const size = Math.hypot(m[2], m[3]);
+    if (size < 4) return;
+    runs.push({ x: m[4], base: m[5], w: item.width * viewport.scale, size, str: item.str });
+  });
+  runs.sort((a, b) => (Math.abs(a.base - b.base) > Math.min(a.size, b.size) * 0.45 ? a.base - b.base : a.x - b.x));
+  // 1. pieces on one line with no wide gap between them
+  const segments = [];
+  runs.forEach((run) => {
+    const last = segments[segments.length - 1];
+    const sameLine = last && Math.abs(last.base - run.base) <= Math.min(last.size, run.size) * 0.45;
+    const gap = last ? run.x - (last.x + last.w) : 0;
+    if (sameLine && gap < last.size * 1.2 && gap > -last.size * 0.6 && Math.abs(last.size - run.size) < last.size * 0.2) {
+      const spaced = gap > last.size * 0.18 && !/\s$/.test(last.str) && !/^\s/.test(run.str);
+      last.str += (spaced ? " " : "") + run.str;
+      last.w = run.x + run.w - last.x;
+    } else {
+      segments.push({ ...run });
+    }
+  });
+  // 2. lines stacked under each other with the same left edge and size: one block
+  const blocks = [];
+  segments.forEach((seg) => {
+    const home = blocks.find((b) => {
+      const drop = seg.base - b.lastBase;
+      return (
+        Math.abs(seg.size - b.size) < b.size * 0.15 &&
+        drop > b.size * 0.7 && drop < b.size * 1.75 &&
+        seg.x > b.x - b.size * 1.5 && seg.x < b.x + b.size * 3 &&
+        seg.x < b.x + b.w
+      );
+    });
+    if (home) {
+      const joinNoSpace = CJK_RE.test(home.text.slice(-1)) || CJK_RE.test(seg.str[0]) || home.text.endsWith("-");
+      home.text += (joinNoSpace ? "" : " ") + seg.str.trim();
+      home.w = Math.max(home.x + home.w, seg.x + seg.w) - Math.min(home.x, seg.x);
+      home.x = Math.min(home.x, seg.x);
+      home.lastBase = seg.base;
+      home.lines += 1;
+    } else {
+      blocks.push({ x: seg.x, top: seg.base - seg.size * 0.95, lastBase: seg.base, w: seg.w, size: seg.size, text: seg.str.trim(), lines: 1 });
+    }
+  });
+  blocks.forEach((b) => {
+    b.bottom = b.lastBase + b.size * 0.32;
+  });
+  return blocks.filter((b) => /\p{L}/u.test(b.text));
+}
+
+function wrapForCanvas(ctx, text, width) {
+  const tokens = CJK_RE.test(text) ? text.match(/[A-Za-z0-9][A-Za-z0-9.,%:/@_'-]*\s*|[\s\S]/g) || [text] : text.match(/\S+\s*/g) || [text];
+  const lines = [];
+  let line = "";
+  tokens.forEach((token) => {
+    if (line && ctx.measureText((line + token).trimEnd()).width > width) {
+      lines.push(line.trimEnd());
+      line = token.trimStart();
+    } else {
+      line += token;
+    }
+  });
+  if (line.trim()) lines.push(line.trimEnd());
+  return lines;
+}
+
+// Covers a block's original text and writes the translation in its place.
+function paintBlock(ctx, block, text, roomRight, centred) {
+  const pad = Math.max(1, block.size * 0.08);
+  const left = Math.max(0, Math.floor(block.x - pad));
+  const top = Math.max(0, Math.floor(block.top - pad));
+  const width = Math.ceil(block.w + pad * 2);
+  const height = Math.ceil(block.bottom - block.top + pad * 2);
+  // paper colour: just outside the block; ink colour: the pixel in it that differs most
+  const paper = ctx.getImageData(Math.max(0, left - 2), Math.max(0, top - 2), 1, 1).data;
+  const sample = ctx.getImageData(left, top, Math.min(width, 260), Math.min(height, Math.ceil(block.size * 1.3))).data;
+  let ink = [20, 20, 20];
+  let far = 0;
+  for (let i = 0; i < sample.length; i += 16) {
+    const d = Math.abs(sample[i] - paper[0]) + Math.abs(sample[i + 1] - paper[1]) + Math.abs(sample[i + 2] - paper[2]);
+    if (d > far) {
+      far = d;
+      ink = [sample[i], sample[i + 1], sample[i + 2]];
+    }
+  }
+  ctx.fillStyle = `rgb(${paper[0]}, ${paper[1]}, ${paper[2]})`;
+  ctx.fillRect(left, top, width, height);
+  // a one-line block may run on to the right as far as there is room; a paragraph keeps its width
+  const room = centred ? Math.max(block.w, ctx.canvas.width * 0.84) : block.lines === 1 ? Math.max(block.w, roomRight) : block.w;
+  let size = block.size;
+  let lines = [];
+  for (let attempt = 0; attempt < 12; attempt++) {
+    ctx.font = `${size}px "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Segoe UI", system-ui, sans-serif`;
+    lines = wrapForCanvas(ctx, text, room);
+    const tall = lines.length * size * 1.22;
+    if (lines.length <= block.lines || tall <= block.bottom - block.top + size * 0.3 || size <= block.size * 0.55) break;
+    size *= 0.93;
+  }
+  ctx.fillStyle = `rgb(${ink[0]}, ${ink[1]}, ${ink[2]})`;
+  ctx.textBaseline = "alphabetic";
+  const step = block.lines > 1 ? Math.min(size * 1.3, (block.lastBase - (block.top + block.size * 0.95)) / (block.lines - 1) || size * 1.22) : size * 1.22;
+  const middle = block.x + block.w / 2;
+  lines.forEach((line, n) => {
+    const x = centred ? Math.max(0, middle - ctx.measureText(line).width / 2) : block.x;
+    ctx.fillText(line, x, block.top + size * 0.95 + n * Math.max(step, size * 1.12));
+  });
+}
+
+// A PDF made of one picture per page (JPEG), at the original page sizes.
+function pdfFromPages(pages) {
+  const enc = new TextEncoder();
+  const parts = [];
+  const offsets = [];
+  let length = 0;
+  const add = (data) => {
+    const bytes = typeof data === "string" ? enc.encode(data) : data;
+    parts.push(bytes);
+    length += bytes.length;
+  };
+  const object = (id, body, stream) => {
+    offsets[id] = length;
+    add(`${id} 0 obj\n${body}\n`);
+    if (stream) {
+      add("stream\n");
+      add(stream);
+      add("\nendstream\n");
+    }
+    add("endobj\n");
+  };
+  add("%PDF-1.4\n%\u00e2\u00e3\u00cf\u00d3\n");
+  const kids = pages.map((_, n) => `${3 + n * 3} 0 R`).join(" ");
+  object(1, "<< /Type /Catalog /Pages 2 0 R >>");
+  object(2, `<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`);
+  pages.forEach((page, n) => {
+    const id = 3 + n * 3;
+    const draw = `q ${page.w.toFixed(2)} 0 0 ${page.h.toFixed(2)} 0 0 cm /Im0 Do Q`;
+    object(id, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${page.w.toFixed(2)} ${page.h.toFixed(2)}] /Contents ${id + 1} 0 R /Resources << /XObject << /Im0 ${id + 2} 0 R >> >> >>`);
+    object(id + 1, `<< /Length ${draw.length} >>`, enc.encode(draw));
+    object(id + 2, `<< /Type /XObject /Subtype /Image /Width ${page.pxW} /Height ${page.pxH} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.jpeg.length} >>`, page.jpeg);
+  });
+  const count = 3 + pages.length * 3;
+  const xref = length;
+  add(`xref\n0 ${count}\n0000000000 65535 f \n`);
+  for (let id = 1; id < count; id++) add(String(offsets[id]).padStart(10, "0") + " 00000 n \n");
+  add(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+  return new Blob(parts, { type: "application/pdf" });
+}
+
+// Returns false when the PDF has no text to work with (a scan), so the caller can
+// fall back to plain translation.
+async function translatePdfKeepingLayout(file, job) {
+  let pdfjs;
+  let doc;
+  const layouts = [];
+  try {
+    pdfjs = await import("./vendor/pdf.min.mjs");
+    pdfjs.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.min.mjs", location.href).href;
+    doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    if (doc.numPages > PDF_MAX_PAGES) return false;
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const viewport = page.getViewport({ scale: PDF_SCALE });
+      layouts.push({ page, viewport, blocks: pdfBlocks((await page.getTextContent()).items, viewport, pdfjs.Util) });
+    }
+  } catch {
+    return false;
+  }
+  const blocks = layouts.flatMap((layout) => layout.blocks);
+  if (blocks.length < 1 || blocks.reduce((sum, b) => sum + b.text.length, 0) < 20) return false;
+  const translated = await translateUnits(blocks.map((b) => b.text), job);
+  if (!translated) return false;
+  blocks.forEach((block, n) => {
+    block.out = translated[n] || block.text;
+  });
+  const pages = [];
+  for (let n = 0; n < layouts.length; n++) {
+    if (job !== docJob) return false;
+    $("docStatus").textContent = `Rebuilding page ${n + 1} of ${layouts.length}…`;
+    const { page, viewport, blocks: here } = layouts[n];
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const leftEdge = Math.min(...here.map((b) => b.x));
+    here.forEach((block) => {
+      // a single line sitting in the middle of the page, away from the left margin: a centred title
+      const centred = block.lines === 1 && Math.abs(block.x + block.w / 2 - canvas.width / 2) < canvas.width * 0.015 && block.x > leftEdge + block.size * 2;
+      // how far a one-line block may extend: up to the next block on its right, or the margin
+      let limit = canvas.width - block.x - canvas.width * 0.04;
+      here.forEach((other) => {
+        if (other !== block && other.x > block.x + block.w * 0.5 && other.top < block.bottom && other.bottom > block.top) {
+          limit = Math.min(limit, other.x - block.x - block.size * 0.6);
+        }
+      });
+      paintBlock(ctx, block, block.out, limit, centred);
+    });
+    const jpeg = await new Promise((done) => canvas.toBlob(done, "image/jpeg", 0.88));
+    pages.push({ w: viewport.width / PDF_SCALE, h: viewport.height / PDF_SCALE, pxW: canvas.width, pxH: canvas.height, jpeg: new Uint8Array(await jpeg.arrayBuffer()) });
+    canvas.width = 1; // free the page before the next one
+  }
+  docBlob = pdfFromPages(pages);
+  docExt = "pdf";
+  docResult = blocks.map((b) => b.out).join("\n\n");
+  renderMarkdownInto($("docBody"), docResult);
+  $("docStatus").textContent = "The download is a PDF with the original page layout. Its text is drawn into the pages, so it cannot be selected or searched.";
+  return true;
+}
+
 const WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
@@ -4908,6 +5129,17 @@ async function translateFile(file) {
   const base = { mode: "document", from: src.code, to: dst.code, tone };
   try {
     const isPdf = ext === "pdf" || file.type === "application/pdf";
+    // A PDF with real text keeps its pages: the same layout, redrawn with the translation.
+    if (isPdf && file.size <= 40 * 1048576) {
+      const laid = await translatePdfKeepingLayout(file, job);
+      if (job !== docJob) return;
+      if (laid) {
+        $("docDownload").textContent = "Download .pdf";
+        setDocActions(true);
+        return;
+      }
+      $("docStatus").textContent = "Reading the file…"; // no text layer (a scan): handled below
+    }
     // Word and text files keep their own format: each paragraph or line is translated
     // and put back where it was.
     if (ext === "docx" || (!isPdf && (DOC_TEXT_TYPES.includes(ext) || file.type.startsWith("text/")))) {

@@ -87,8 +87,11 @@ interface live in `prefs.js`.
   - **Text files keep their lines and type:** subtitles (.srt, .vtt) keep their
     numbers and times, Markdown keeps its marks, and the download has the original
     extension.
-  - **PDFs** come back as text with the headings, lists and tables of the original,
-    not as the same page layout. For an exact layout, convert the PDF to Word first.
+  - **PDFs keep their pages.** Each page is redrawn with the translation written over
+    the original text in the same place, size and colour, so tables, pictures and
+    the layout stay (up to 40 pages). The text in the result is part of the page
+    picture, so it cannot be selected or searched; fonts become the device's own
+    font. A scanned PDF (no real text) comes back as text with headings and lists.
   - Through Gemini a document can be up to 120,000 characters (a PDF 3 MB); on the
     device there is no limit. Results can also be copied or saved as a PDF.
 
