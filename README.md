@@ -31,6 +31,11 @@ Also on the device:
 - **Offline packs** (Profile tab): shows and downloads the translation packs for the
   chosen languages, the speech packs (so Live listens without Google's cloud speech
   service), and the summary model.
+- **Translate while typing** (Profile > Appearance, on by default): with a device
+  translator the result follows every pause in typing, with no request. Without one,
+  Gemini is asked once typing has stopped for 0.8 s (at most 8 times a minute, and
+  only for more than a word or two); the answer is remembered, so pressing Translate
+  afterwards is immediate.
 - **Remembered translations**: a sentence Gemini has translated is kept (the newest
   300), so repeating it costs no request. This covers the Translate button and the
   lines of Live mode.

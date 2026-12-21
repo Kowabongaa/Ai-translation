@@ -93,6 +93,7 @@ const WORDS = {
   "Light": ["淺色", "Terang"],
   "Dark": ["深色", "Gelap"],
   "App language": ["介面語言", "Bahasa aplikasi"],
+  "Translate while typing": ["邊打字邊翻譯", "Terjemahkan sambil mengetik"],
   "Glossary": ["詞彙表", "Glosarium"],
   "One term per line. Write": ["每行一個詞。寫成", "Satu istilah per baris. Tulis"],
   "to fix how a term is translated, or just a name to keep it unchanged. Gemini follows it in every translation, including Live mode.": ["可固定某個詞的譯法；只寫名稱則保持原樣。Gemini 在所有翻譯（包含即時模式）都會遵守。", "untuk menetapkan terjemahan sebuah istilah, atau tulis nama saja agar tidak diubah. Gemini mengikutinya di setiap terjemahan, termasuk mode Langsung."],

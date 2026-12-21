@@ -628,6 +628,8 @@ async function runTranslation() {
   $("r1Text").textContent = geminiUse === "never" ? "Translating on this device..." : "Translating...";
   const improve = forceGemini;
   forceGemini = false;
+  clearTimeout(typeTimer); // the button takes over from translate-while-typing
+  typeSeq += 1;
   $("r1Text").classList.add("placeholder");
   $("r1Note").classList.add("hidden");
 
@@ -4964,5 +4966,99 @@ async function transcribeClipOnDevice(blob, fromLang, toLang, twoWay) {
   }
   return { transcript, translation, language: spoken.code, target: target.code, note: "" };
 }
+
+// =========================================================================
+// TRANSLATE WHILE TYPING: the answer is on screen by the time you stop
+// =========================================================================
+// On the device it follows every pause in typing (free, no network). Without a
+// device translator, Gemini is asked once typing has stopped for a moment, and the
+// answer is remembered, so pressing Translate afterwards costs nothing and no time.
+
+let typeAhead = true;
+try {
+  typeAhead = localStorage.getItem("tr_type_ahead") !== "0";
+} catch {}
+let typeTimer = null;
+let typeSeq = 0;
+let typeAsked = []; // times of recent Gemini requests made while typing
+const TYPE_DEVICE_MS = 220;
+const TYPE_GEMINI_MS = 800;
+const TYPE_GEMINI_PER_MIN = 8;
+
+function showTyped(text, res, via) {
+  $("r1Text").textContent = res.translation;
+  $("r1Text").classList.remove("placeholder");
+  $("r2Text").textContent = text;
+  $("r2Text").classList.remove("placeholder");
+  $("r1Note").textContent = res.note ? "💡 " + res.note : "";
+  $("r1Note").classList.toggle("hidden", !res.note);
+  showVia(via);
+}
+
+// Still the same text in the box, and nothing else has taken over?
+function typedStill(seq, text) {
+  return seq === typeSeq && !$("go").disabled && !isRecording && $("input").value.trim() === text;
+}
+
+async function typeTranslate(text, seq, waited) {
+  if (!typedStill(seq, text)) return;
+  const key = src.auto ? "" : cacheKey("text", src.code, dst.code, text);
+  const saved = key ? cacheGet(key) : null;
+  if (saved && (!saved.l || saved.l === src.code)) {
+    showTyped(text, { translation: saved.t, note: saved.n || "" }, "saved");
+    return;
+  }
+  // the device: only when the text is in the left-hand language (the button handles the rest)
+  const guess = guessLanguageByScript(text);
+  const leftToRight = !src.auto && !(guess && guess.code === dst.code && guess.code !== src.code);
+  let onDevice = false;
+  if (leftToRight && "Translator" in self) {
+    const local = await translateOnDevice(text, src, dst, false);
+    if (!typedStill(seq, text)) return;
+    if (local !== null) {
+      showTyped(text, { translation: local, note: "" }, "device");
+      onDevice = true;
+      if (geminiUse !== "polish") return;
+    }
+  }
+  if (geminiUse === "never") return;
+  if (waited < TYPE_GEMINI_MS) {
+    typeTimer = setTimeout(() => typeTranslate(text, seq, TYPE_GEMINI_MS), TYPE_GEMINI_MS - waited);
+    return;
+  }
+  // Gemini: only for something worth a request, and not too often
+  const enough = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(text) ? text.length >= 4 : text.split(/\s+/).length >= 2 && text.length >= 6;
+  const now = Date.now();
+  typeAsked = typeAsked.filter((at) => now - at < 60000);
+  if (!enough || typeAsked.length >= TYPE_GEMINI_PER_MIN || text.length > 600) return;
+  typeAsked.push(now);
+  try {
+    const res = await translateWithGemini(text, src, dst);
+    if (!res.translation) return;
+    if (key && (!res.language || res.language === src.code)) cachePut(key, { t: res.translation, n: res.note, l: res.language || "" });
+    if (!typedStill(seq, text)) return;
+    if (src.auto) applyDetected(res);
+    else flipLanguagesIfNeeded(res.language);
+    showTyped(text, res, "gemini");
+  } catch {
+    if (!onDevice) showVia("");
+  }
+}
+
+$("input").addEventListener("input", () => {
+  clearTimeout(typeTimer);
+  typeSeq += 1;
+  if (!typeAhead) return;
+  const text = $("input").value.trim();
+  if (text.length < 2) return;
+  const seq = typeSeq;
+  typeTimer = setTimeout(() => typeTranslate(text, seq, TYPE_DEVICE_MS), TYPE_DEVICE_MS);
+});
+
+$("typeAheadToggle").checked = typeAhead;
+$("typeAheadToggle").addEventListener("change", () => {
+  typeAhead = $("typeAheadToggle").checked;
+  try { localStorage.setItem("tr_type_ahead", typeAhead ? "1" : "0"); } catch {}
+});
 
 render();
