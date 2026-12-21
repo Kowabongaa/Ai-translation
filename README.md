@@ -99,6 +99,11 @@ interface live in `prefs.js`.
     translated into the language on the left, so with English → Chinese chosen a
     Chinese file comes back in English (when the two languages are written
     differently).
+  - **Scanned pages, and pages whose text cannot be read back** (some textbooks use
+    fonts with private codes), are sent to Gemini as pictures, one request a page
+    (server mode `page`). Gemini returns where each piece of text is and its
+    translation, and the page keeps its layout. This needs Gemini and is slower.
+  - **Long PDFs** (more than 12 pages) ask which pages to translate, up to 40 at a time.
   - `samples/` has one English and one Chinese PDF to try.
   - Through Gemini a document can be up to 120,000 characters (a PDF 3 MB); on the
     device there is no limit. Results can also be copied or saved as a PDF.
