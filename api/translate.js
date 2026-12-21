@@ -296,6 +296,13 @@ async function askGemini(apiKey, parts, options) {
 
   let response;
   let data;
+  const tries = [];
+  const began = Date.now();
+  for (let round = 0; round < 2; round++) {
+  // Every model answered "overloaded", "unavailable" or too slowly. That often passes
+  // within a moment, so the line is gone through once more if there is time left.
+  if (round === 1 && (response.ok || response.status < 500 || Date.now() - began > 20000)) break;
+  if (round === 1) await new Promise((resolve) => setTimeout(resolve, 700));
   for (let n = 0; n < models.length; n++) {
     const model = models[n];
     // A short job (a sentence, a few lines) should not wait long on one model while
@@ -320,10 +327,11 @@ async function askGemini(apiKey, parts, options) {
       ({ response, data } = await callGemini(apiKey, model, parts, false, false, undefined, limits));
       message = (data && data.error && data.error.message) || "";
     }
+    // which model was tried, what it answered and how long it took
+    tries.push({ model, status: response.status, ms: Date.now() - startedAt });
     if (options && options.info) {
       options.info.model = model;
-      // which model was tried, what it answered and how long it took (shown only when asked for)
-      (options.info.tries = options.info.tries || []).push({ model, status: response.status, ms: Date.now() - startedAt });
+      options.info.tries = tries;
     }
     if (response.ok) break;
     closeModel(model, response.status, message);
@@ -331,12 +339,15 @@ async function askGemini(apiKey, parts, options) {
     if (response.status === 429 || response.status === 404 || response.status >= 500) continue;
     break;
   }
+  }
 
   if (!response.ok) {
     const error = new Error(
       (data && data.error && data.error.message) || "Gemini request failed"
     );
-    error.upstreamStatus = response.status;
+    // if any model said "allowance used up", that is what the person should be told
+    error.upstreamStatus = tries.length && tries.every((t) => t.status === 429) ? 429 : response.status;
+    error.tries = tries;
     throw error;
   }
 
@@ -1205,6 +1216,9 @@ Text to translate:
           "The server's Gemini key or model was rejected. Check GEMINI_API_KEY (and GEMINI_MODEL) in Vercel."
       });
     }
-    return send(res, 502, { error: "Translation service error. Please try again." });
+    return send(res, 502, {
+      error: "Translation service error. Please try again.",
+      ...(err && err.tries ? { tries: err.tries.map((t) => `${t.model} ${t.status} ${t.ms}ms`) } : {})
+    });
   }
 };
