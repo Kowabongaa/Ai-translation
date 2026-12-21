@@ -4319,6 +4319,8 @@ const DOC_TEXT_TYPES = ["txt", "md", "markdown", "srt", "vtt", "csv", "log", "js
 let docJob = 0;
 let docResult = "";
 let docName = "document";
+let docBlob = null;   // a translated Word file, when the original was one
+let docExt = "md";    // what the Download button saves
 
 // Reads one file out of a .zip (a .docx is a zip) without any library.
 async function unzipEntry(buffer, wanted) {
@@ -4579,6 +4581,296 @@ async function devicePairFor(sample, wait) {
   return (await getDeviceTranslator(from, to, wait)) ? { from, to } : null;
 }
 
+// ---- Keeping a document's own format --------------------------------------
+
+// Translates a list of paragraphs or lines one for one: on the device when it can,
+// otherwise through Gemini in batches that come back with the same number of lines.
+async function translateUnits(texts, job) {
+  const out = new Array(texts.length).fill("");
+  if (!texts.length) return out;
+  const pair = await devicePairFor(texts.slice(0, 8).join(" "), geminiUse === "never");
+  if (pair) {
+    for (let n = 0; n < texts.length; n++) {
+      if (job !== docJob) return null;
+      const got = await translateOnDevice(texts[n], pair.from, pair.to, true);
+      out[n] = got === null ? texts[n] : got;
+      if (n % 5 === 4 || n === texts.length - 1) $("docStatus").textContent = `Translating on this device… ${Math.round(((n + 1) / texts.length) * 100)}%`;
+    }
+    return out;
+  }
+  if (geminiUse === "never") {
+    throw new Error("This language pair is not on this device yet. Download it in Profile › Offline packs.");
+  }
+  if (texts.join("").length > DOC_MAX_CHARS) {
+    throw new Error(`That document is too long (${Math.round(texts.join("").length / 1000)}k characters; the limit is ${DOC_MAX_CHARS / 1000}k). Split it and try again.`);
+  }
+  const base = { mode: "lines", from: src.code, to: dst.code, tone };
+  // one request, or the same lines in two halves if the count came back wrong
+  const ask = async (from, to) => {
+    if (job !== docJob) return;
+    try {
+      const res = await documentRequest({ ...base, lines: texts.slice(from, to) }, job);
+      (res.items || []).forEach((line, n) => { out[from + n] = line; });
+    } catch (err) {
+      if (!(err && err.status === 502) || to - from < 2) {
+        if (to - from > 1 || !(err && err.status === 502)) throw err;
+        out[from] = texts[from]; // a single line Gemini would not return: left as it was
+        return;
+      }
+      const mid = Math.ceil((from + to) / 2);
+      await ask(from, mid);
+      await ask(mid, to);
+    }
+  };
+  let start = 0;
+  while (start < texts.length) {
+    if (job !== docJob) return null;
+    let end = start;
+    let size = 0;
+    while (end < texts.length && end - start < 40 && (end === start || size + texts[end].length <= 5000)) {
+      size += texts[end].length;
+      end += 1;
+    }
+    $("docStatus").textContent = `Translating into ${dst.name}… ${Math.round((start / texts.length) * 100)}%`;
+    await ask(start, end);
+    start = end;
+  }
+  return job === docJob ? out : null;
+}
+
+// --- reading and rewriting a .zip (a Word file is one) ---
+function zipEntries(buffer) {
+  const view = new DataView(buffer);
+  let end = buffer.byteLength - 22;
+  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end -= 1;
+  if (end < 0) throw new Error("That file is not a valid Word document.");
+  const count = view.getUint16(end + 10, true);
+  let at = view.getUint32(end + 16, true);
+  const entries = [];
+  for (let n = 0; n < count && at + 46 <= buffer.byteLength; n++) {
+    if (view.getUint32(at, true) !== 0x02014b50) break;
+    const nameLen = view.getUint16(at + 28, true);
+    const local = view.getUint32(at + 42, true);
+    const nameBytes = new Uint8Array(buffer.slice(at + 46, at + 46 + nameLen));
+    entries.push({
+      name: new TextDecoder().decode(nameBytes),
+      nameBytes,
+      flags: view.getUint16(at + 8, true),
+      method: view.getUint16(at + 10, true),
+      time: view.getUint16(at + 12, true),
+      date: view.getUint16(at + 14, true),
+      crc: view.getUint32(at + 16, true),
+      csize: view.getUint32(at + 20, true),
+      usize: view.getUint32(at + 24, true),
+      start: local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true)
+    });
+    at += 46 + nameLen + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+  }
+  return entries;
+}
+
+async function zipEntryBytes(buffer, entry) {
+  const data = new Uint8Array(buffer, entry.start, entry.csize);
+  if (entry.method === 0) return data.slice();
+  if (entry.method !== 8 || typeof DecompressionStream !== "function") {
+    throw new Error("This browser cannot open Word files. Save the document as PDF and try again.");
+  }
+  return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+}
+
+let crcTable = null;
+function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c >>> 0;
+    }
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = crcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// The same zip with some files replaced; everything else is copied untouched.
+async function rebuildZip(buffer, entries, replaced, type) {
+  const parts = [];
+  const central = [];
+  let offset = 0;
+  for (const entry of entries) {
+    let data = new Uint8Array(buffer, entry.start, entry.csize);
+    let { method, crc, usize } = entry;
+    if (replaced.has(entry.name)) {
+      const raw = replaced.get(entry.name);
+      crc = crc32(raw);
+      usize = raw.length;
+      if (typeof CompressionStream === "function") {
+        data = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("deflate-raw"))).arrayBuffer());
+        method = 8;
+      } else {
+        data = raw;
+        method = 0;
+      }
+    }
+    const flags = entry.flags & 0x0800; // only "the name is UTF-8" is kept
+    const head = new DataView(new ArrayBuffer(30));
+    head.setUint32(0, 0x04034b50, true);
+    head.setUint16(4, 20, true);
+    head.setUint16(6, flags, true);
+    head.setUint16(8, method, true);
+    head.setUint16(10, entry.time, true);
+    head.setUint16(12, entry.date, true);
+    head.setUint32(14, crc, true);
+    head.setUint32(18, data.length, true);
+    head.setUint32(22, usize, true);
+    head.setUint16(26, entry.nameBytes.length, true);
+    parts.push(head.buffer, entry.nameBytes, data);
+    const dir = new DataView(new ArrayBuffer(46));
+    dir.setUint32(0, 0x02014b50, true);
+    dir.setUint16(4, 20, true);
+    dir.setUint16(6, 20, true);
+    dir.setUint16(8, flags, true);
+    dir.setUint16(10, method, true);
+    dir.setUint16(12, entry.time, true);
+    dir.setUint16(14, entry.date, true);
+    dir.setUint32(16, crc, true);
+    dir.setUint32(20, data.length, true);
+    dir.setUint32(24, usize, true);
+    dir.setUint16(28, entry.nameBytes.length, true);
+    dir.setUint32(42, offset, true);
+    central.push(dir.buffer, entry.nameBytes);
+    offset += 30 + entry.nameBytes.length + data.length;
+  }
+  const dirSize = central.reduce((sum, part) => sum + part.byteLength, 0);
+  const tail = new DataView(new ArrayBuffer(22));
+  tail.setUint32(0, 0x06054b50, true);
+  tail.setUint16(8, entries.length, true);
+  tail.setUint16(10, entries.length, true);
+  tail.setUint32(12, dirSize, true);
+  tail.setUint32(16, offset, true);
+  return new Blob([...parts, ...central, tail.buffer], { type });
+}
+
+// Shares a translated paragraph out over the pieces the original was written in,
+// in the same proportions, so bold or coloured parts stay roughly where they were.
+function spreadOverRuns(text, lengths) {
+  const total = lengths.reduce((sum, n) => sum + n, 0);
+  const filled = lengths.map(() => "");
+  const last = lengths.reduce((found, n, i) => (n > 0 ? i : found), -1);
+  if (last < 0 || !total) return filled;
+  const spaced = /\s/.test(text) && !/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(text);
+  const tokens = spaced ? text.match(/\S+\s*|\s+/g) || [text] : Array.from(text);
+  let used = 0;
+  let k = 0;
+  let before = 0;
+  lengths.forEach((len, i) => {
+    if (!len) return;
+    before += len;
+    const until = i === last ? Infinity : Math.round((text.length * before) / total);
+    while (k < tokens.length && (used < until || i === last) && (i === last || used + tokens[k].length / 2 <= until)) {
+      filled[i] += tokens[k];
+      used += tokens[k].length;
+      k += 1;
+    }
+  });
+  return filled;
+}
+
+const WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+// A Word file comes back as a Word file: same styles, tables, pictures, headers.
+async function translateDocx(file, job) {
+  const buffer = await file.arrayBuffer();
+  const entries = zipEntries(buffer);
+  const targets = entries.filter((e) => /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/.test(e.name));
+  if (!targets.some((e) => e.name === "word/document.xml")) throw new Error("That file is not a valid Word document.");
+  const parsed = [];
+  const units = [];
+  for (const entry of targets) {
+    const dom = new DOMParser().parseFromString(new TextDecoder().decode(await zipEntryBytes(buffer, entry)), "application/xml");
+    if (dom.getElementsByTagName("parsererror").length) continue;
+    parsed.push({ entry, dom });
+    for (const para of Array.from(dom.getElementsByTagNameNS(WORD_NS, "p"))) {
+      const pieces = Array.from(para.getElementsByTagNameNS(WORD_NS, "t")).filter((t) => {
+        let up = t.parentNode;
+        while (up && !(up.namespaceURI === WORD_NS && up.localName === "p")) up = up.parentNode;
+        return up === para; // text of a text box inside this paragraph belongs to its own paragraph
+      });
+      const text = pieces.map((t) => t.textContent).join("");
+      if (!text.trim() || !/\p{L}/u.test(text)) continue;
+      const styleNode = para.getElementsByTagNameNS(WORD_NS, "pStyle")[0];
+      const style = styleNode ? styleNode.getAttributeNS(WORD_NS, "val") || styleNode.getAttribute("w:val") || "" : "";
+      const level = /^title$/i.test(style) ? 1 : (/^heading\s*([1-6])$/i.exec(style) || [])[1];
+      units.push({
+        pieces,
+        text,
+        body: entry.name === "word/document.xml",
+        mark: level ? "#".repeat(Number(level)) + " " : para.getElementsByTagNameNS(WORD_NS, "numPr").length ? "- " : ""
+      });
+    }
+  }
+  if (!units.length) throw new Error("No text was found in that file.");
+  const translated = await translateUnits(units.map((u) => u.text.trim()), job);
+  if (!translated) return false;
+  units.forEach((unit, n) => {
+    const lead = /^\s*/.exec(unit.text)[0];
+    const trail = /\s*$/.exec(unit.text)[0];
+    const shares = spreadOverRuns(lead + (translated[n] || unit.text.trim()) + trail, unit.pieces.map((t) => t.textContent.length));
+    unit.pieces.forEach((t, i) => {
+      t.textContent = shares[i];
+      t.setAttributeNS("http://www.w3.org/XML/1998/namespace", "xml:space", "preserve");
+    });
+  });
+  const replaced = new Map();
+  parsed.forEach(({ entry, dom }) => {
+    const xml = new XMLSerializer().serializeToString(dom);
+    replaced.set(entry.name, new TextEncoder().encode(/^<\?xml/.test(xml) ? xml : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + xml));
+  });
+  docBlob = await rebuildZip(buffer, entries, replaced, DOCX_TYPE);
+  docExt = "docx";
+  docResult = units
+    .map((unit, n) => (unit.body ? unit.mark + (translated[n] || unit.text.trim()) : ""))
+    .filter(Boolean)
+    .join("\n\n");
+  renderMarkdownInto($("docBody"), docResult);
+  $("docStatus").textContent = "The download is a Word file with the original formatting.";
+  return true;
+}
+
+// Text files keep every line where it was: subtitles keep their numbers and times,
+// Markdown keeps its marks, and the download has the original file type.
+async function translateTextFile(file, ext, job) {
+  const lines = (await file.text()).replace(/\r\n?/g, "\n").split("\n");
+  const units = [];
+  lines.forEach((line, i) => {
+    if (!line.trim() || !/\p{L}/u.test(line) || /-->/.test(line)) return; // blank, numbers only, subtitle times
+    const parts = /^(\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.)]\s+|>\s+)?)([\s\S]*?)(\s*)$/.exec(line);
+    units.push({ i, lead: parts[1], text: parts[2], trail: parts[3] });
+  });
+  if (!units.length) throw new Error("No text was found in that file.");
+  const translated = await translateUnits(units.map((u) => u.text), job);
+  if (!translated) return false;
+  units.forEach((unit, n) => {
+    lines[unit.i] = unit.lead + (translated[n] || unit.text) + unit.trail;
+  });
+  docResult = lines.join("\n");
+  docExt = ext || "txt";
+  if (ext === "md" || ext === "markdown" || ext === "txt" || !ext) {
+    renderMarkdownInto($("docBody"), docResult);
+  } else {
+    const pre = document.createElement("pre");
+    pre.className = "doc-plain";
+    pre.dir = "auto";
+    pre.textContent = docResult;
+    $("docBody").textContent = "";
+    $("docBody").append(pre);
+  }
+  $("docStatus").textContent = "";
+  return true;
+}
+
 function setDocActions(on) {
   ["docPdf", "docDownload", "docCopy"].forEach((id) => {
     $(id).disabled = !on;
@@ -4604,6 +4896,9 @@ async function translateFile(file) {
   const ext = (name.match(/\.([a-z0-9]+)$/i) || ["", ""])[1].toLowerCase();
   docName = name.replace(/\.[a-z0-9]+$/i, "");
   docResult = "";
+  docBlob = null;
+  docExt = "md";
+  $("docDownload").textContent = "Download .md";
   $("docTitle").textContent = name;
   $("docBody").textContent = "";
   $("docStatus").textContent = "Reading the file…";
@@ -4613,6 +4908,16 @@ async function translateFile(file) {
   const base = { mode: "document", from: src.code, to: dst.code, tone };
   try {
     const isPdf = ext === "pdf" || file.type === "application/pdf";
+    // Word and text files keep their own format: each paragraph or line is translated
+    // and put back where it was.
+    if (ext === "docx" || (!isPdf && (DOC_TEXT_TYPES.includes(ext) || file.type.startsWith("text/")))) {
+      const done = ext === "docx" ? await translateDocx(file, job) : await translateTextFile(file, ext, job);
+      if (!done || job !== docJob) return;
+      $("docDownload").textContent = `Download .${docExt}`;
+      $("docStatus").classList.toggle("hidden", !$("docStatus").textContent);
+      setDocActions(true);
+      return;
+    }
     // The device first: read the text here and translate it here, with no size limit.
     let localText = null;
     if (geminiUse !== "polish" && "Translator" in self) {
@@ -4704,7 +5009,20 @@ $("docCopy").onclick = () => {
     () => toast("Copy unavailable")
   );
 };
-$("docDownload").onclick = () => downloadText(docResult, `${docName} (${dst.name}).md`);
+$("docDownload").onclick = () => {
+  const name = `${docName} (${dst.name}).${docExt}`;
+  if (!docBlob) {
+    downloadText(docResult, name);
+    return;
+  }
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(docBlob);
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+};
 $("docPdf").onclick = () => {
   renderMarkdownInto($("printArea"), docResult);
   printArea(`${docName} (${dst.name})`);

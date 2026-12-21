@@ -79,9 +79,18 @@ interface live in `prefs.js`.
 
 - **Camera button:** photograph or pick an image (or paste a screenshot into the
   text box). Gemini reads the text in it and translates it.
-- **File button:** PDF (up to 3 MB), Word (.docx) and text files. Text and Word
-  files are translated in pieces of about 6,000 characters, up to 120,000 in all.
-  The result can be copied, downloaded as Markdown or saved as a PDF.
+- **File button:** PDF, Word (.docx) and text files.
+  - **Word files keep their format.** Every paragraph is translated and put back in
+    place, so the download is a .docx with the same styles, fonts, tables, pictures,
+    headers and footers. Bold or coloured parts inside a paragraph stay in roughly
+    the same position, not on exactly the same words.
+  - **Text files keep their lines and type:** subtitles (.srt, .vtt) keep their
+    numbers and times, Markdown keeps its marks, and the download has the original
+    extension.
+  - **PDFs** come back as text with the headings, lists and tables of the original,
+    not as the same page layout. For an exact layout, convert the PDF to Word first.
+  - Through Gemini a document can be up to 120,000 characters (a PDF 3 MB); on the
+    device there is no limit. Results can also be copied or saved as a PDF.
 
 ## Languages
 

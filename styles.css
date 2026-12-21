@@ -1814,6 +1814,13 @@ nav button.on::after {
   cursor: pointer;
 }
 
+.doc-plain {
+  margin: 0;
+  white-space: pre-wrap;
+  font: inherit;
+  font-size: 14px;
+}
+
 /* ---- dark theme ---- */
 html[data-theme="dark"] {
   color-scheme: dark;
