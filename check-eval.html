@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Double-check measurement</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 20px; color: #16213a; background: #f5f7fb; }
+  main { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  p { margin: 8px 0; }
+  button { font: inherit; padding: 12px 18px; border: 0; border-radius: 10px; background: #2a5bea; color: #fff; margin: 8px 8px 8px 0; }
+  button:disabled { background: #9fb0d8; }
+  #bar { height: 8px; background: #dde4f3; border-radius: 4px; overflow: hidden; margin: 12px 0; }
+  #fill { height: 100%; width: 0; background: #2a5bea; }
+  .row { background: #fff; border: 1px solid #dde4f3; border-radius: 10px; padding: 10px 12px; margin: 8px 0; font-size: 14px; }
+  .row b { color: #2a5bea; }
+  .fixed { border-color: #e0a100; }
+  .err { color: #b3261e; }
+  .quiet { color: #5c6885; font-size: 14px; }
+  textarea { width: 100%; height: 120px; box-sizing: border-box; font: 12px/1.4 ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+<h1>Double-check measurement</h1>
+<p>This page translates 30 test sentences with the app’s server, then asks the server to check each translation, the same way the “Double-check translations” switch does.</p>
+<p class="quiet">It sends about 60 requests to Gemini with this site’s key and takes about 5 minutes. Keep the page open until it says it is finished, then press “Copy results” and paste them to Claude.</p>
+<button id="start">Start</button><button id="copy" disabled>Copy results</button>
+<div id="bar"><div id="fill"></div></div>
+<p id="status" class="quiet">Not started.</p>
+<div id="rows"></div>
+<textarea id="out" readonly hidden></textarea>
+</main>
+<script>
+const SENTENCES = [
+  "The invoice is due on the 15th, not the 5th, and the amount is NT$48,500 excluding tax.",
+  "Unless the client approves the design by Friday, we cannot start production next week.",
+  "I didn't say she missed the deadline; I said she asked for more time.",
+  "Only two of the twelve samples failed the test, so the batch was not rejected.",
+  "Please send the report to Mr. Lin before you leave, not after the meeting.",
+  "The flight was moved from 7:40 a.m. to 7:40 p.m., so we will arrive a day later.",
+  "He has been working here since 2019, but he was only promoted last month.",
+  "If the temperature rises above 85 degrees Celsius, shut the machine down immediately.",
+  "We should have ordered the parts earlier; now they won't arrive until March.",
+  "Neither the supplier nor the customer has signed the contract yet.",
+  "The meeting is every other Tuesday, starting from the second week of January.",
+  "She would rather pay a little more than wait another three weeks.",
+  "Sales fell by 12 percent in the third quarter, to 3.4 million dollars.",
+  "Don't hesitate to call me if anything is unclear, even on the weekend.",
+  "It's not that the price is too high; it's that the delivery time is too long.",
+  "發票金額是新台幣四萬八千五百元，未稅，請在十五號以前付款。",
+  "除非客戶在週五前確認設計，否則我們下週無法開始生產。",
+  "我不是說她沒趕上期限，我是說她要求延長時間。",
+  "十二個樣品中只有兩個沒通過測試，所以這批貨沒有被退回。",
+  "會議從下午三點改到早上十點，地點不變。",
+  "他從二〇一九年就在這裡工作，但是上個月才升職。",
+  "如果溫度超過攝氏八十五度，請立刻關機。",
+  "我們早該訂零件的，現在要到三月才會到。",
+  "供應商和客戶都還沒有簽合約。",
+  "會議是每隔一週的星期二，從一月的第二週開始。",
+  "她寧可多付一點錢，也不想再等三個星期。",
+  "第三季的銷售額下降了百分之十二，降到三百四十萬美元。",
+  "這份報告請在你離開之前寄給林先生，不是會議之後。",
+  "不是價格太高，而是交期太長。",
+  "明天的面試不用帶履歷，但是一定要帶身分證。"
+];
+// about 13 requests a minute, under the free allowance of the lighter models
+const GAP_MS = Number(new URLSearchParams(location.search).get("gap")) || 4500;
+const results = [];
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function ask(body, again) {
+  const headers = { "Content-Type": "application/json" };
+  let code = "";
+  try { code = localStorage.getItem("tr_code") || ""; } catch {}
+  if (code) headers["x-app-code"] = encodeURIComponent(code);
+  const began = performance.now();
+  let response;
+  let data = {};
+  try {
+    response = await fetch("/api/translate", { method: "POST", headers, body: JSON.stringify(body) });
+    data = await response.json().catch(() => ({}));
+  } catch {
+    response = { ok: false, status: 0 };
+  }
+  const ms = Math.round(performance.now() - began);
+  if (!response.ok && !again && (response.status === 429 || response.status >= 500 || response.status === 0)) {
+    await sleep(12000);
+    return ask(body, true);
+  }
+  const tries = data.debug || data.tries || [];
+  const answered = tries.filter((one) => one.status === 200).pop();
+  return { ok: response.ok, status: response.status, ms, data, model: answered ? answered.model : "" };
+}
+
+function show(row) {
+  const box = document.createElement("div");
+  box.className = "row" + (row.fix ? " fixed" : "");
+  const line = (label, text, cls) => {
+    const p = document.createElement("div");
+    if (cls) p.className = cls;
+    const b = document.createElement("b");
+    b.textContent = label + " ";
+    p.append(b, document.createTextNode(text));
+    box.append(p);
+  };
+  line(row.i + ".", row.s);
+  if (row.e) line("Error:", row.e, "err");
+  else {
+    line("Translation:", row.t + "  (" + row.m + ", " + (row.ms / 1000).toFixed(1) + " s)");
+    if (row.ce) line("Check failed:", row.ce, "err");
+    else if (row.fix) line("Corrected to:", row.fix + "  (" + row.why + "; " + row.cm + ", " + (row.cms / 1000).toFixed(1) + " s)");
+    else line("Check:", "passed  (" + row.cm + ", " + (row.cms / 1000).toFixed(1) + " s)", "quiet");
+  }
+  $("rows").append(box);
+}
+
+async function run() {
+  $("start").disabled = true;
+  for (let n = 0; n < SENTENCES.length; n++) {
+    const s = SENTENCES[n];
+    const row = { i: n + 1, s };
+    $("status").textContent = "Sentence " + (n + 1) + " of " + SENTENCES.length + ": translating…";
+    const first = await ask({ mode: "text", from: "en", to: "zh-TW", tone: "natural", auto: true, debug: true, text: s });
+    if (!first.ok || !first.data.translation) {
+      row.e = (first.data && first.data.error) || "HTTP " + first.status;
+    } else {
+      row.t = String(first.data.translation);
+      row.m = first.model.replace("gemini-", "");
+      row.ms = first.ms;
+      const source = first.data.language === "zh-TW" ? "zh-TW" : "en";
+      const target = source === "en" ? "zh-TW" : "en";
+      await sleep(GAP_MS);
+      $("status").textContent = "Sentence " + (n + 1) + " of " + SENTENCES.length + ": checking…";
+      const second = await ask({ mode: "check", text: s, translation: row.t, from: source, to: target, tone: "natural", debug: true });
+      if (!second.ok) row.ce = (second.data && second.data.error) || "HTTP " + second.status;
+      else {
+        row.cm = second.model.replace("gemini-", "");
+        row.cms = second.ms;
+        if (second.data.ok === false && second.data.translation) {
+          row.fix = String(second.data.translation);
+          row.why = String(second.data.why || "");
+        }
+      }
+    }
+    results.push(row);
+    show(row);
+    $("fill").style.width = Math.round(((n + 1) / SENTENCES.length) * 100) + "%";
+    $("out").value = JSON.stringify(results);
+    $("copy").disabled = false;
+    if (n < SENTENCES.length - 1) await sleep(GAP_MS);
+  }
+  const changed = results.filter((row) => row.fix).length;
+  const failed = results.filter((row) => row.e || row.ce).length;
+  $("status").textContent = "Finished. The check changed " + changed + " of " + results.length + " translations" + (failed ? "; " + failed + " requests failed" : "") + ". Press “Copy results” and paste them to Claude.";
+}
+
+$("start").addEventListener("click", run);
+$("copy").addEventListener("click", async () => {
+  const text = JSON.stringify(results);
+  try {
+    await navigator.clipboard.writeText(text);
+    $("copy").textContent = "Copied";
+  } catch {
+    $("out").hidden = false;
+    $("out").focus();
+    $("out").select();
+    $("copy").textContent = "Select all and copy from the box";
+  }
+});
+</script>
+</body>
+</html>

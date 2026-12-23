@@ -13,7 +13,7 @@ const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-3.1-flash-lite";
 // Further models, each with an allowance of its own, asked when the two above refuse
 // or are overloaded. On the free tier (December 2026) the main model gets 20 requests
 // a day, each Flash Lite model 500, and the Gemma models 14,400.
-const BACKUP_MODELS = (process.env.GEMINI_BACKUPS || "gemini-3.5-flash-lite,gemma-4-31b-it")
+const BACKUP_MODELS = (process.env.GEMINI_BACKUPS || "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemma-4-31b-it")
   .split(",")
   .map((name) => name.trim())
   .filter(Boolean);
@@ -40,8 +40,8 @@ function closeModel(model, status, message) {
     } else {
       ms = 65 * 1000;
     }
-  } else if (status === 404) {
-    ms = 6 * 3600 * 1000; // this key does not have that model
+  } else if (status === 404 || status === 403) {
+    ms = 6 * 3600 * 1000; // this key does not have that model, or may not use it
   } else if (status >= 500) {
     ms = 20 * 1000; // overloaded or unavailable just now
   }
@@ -55,6 +55,7 @@ function closeModel(model, status, message) {
 // the quicker ones for a few minutes: Google's speed differs from model to model
 // and from hour to hour.
 const slowUntil = new Map();
+const RUN_LIMIT_MS = 55000;           // all the models together, for one request
 const HEDGE_LINE_MS = 2500;           // silent this long: the next model is asked as well
 const SLOW_FOR_MS = 3 * 60 * 1000;     // and the silent one goes behind the others for this long
 
@@ -79,7 +80,7 @@ function modelLine(preferred, parts) {
     ...busy,
     ...open.filter(gemma),
     ...closed.filter((name) => !busy.includes(name))
-  ].slice(0, 5);
+  ].slice(0, 8);
 }
 
 function geminiUrl(model) {
@@ -338,7 +339,14 @@ async function askGemini(apiKey, parts, options) {
   // One model asked once: what it answered, and how long it took.
   const tryOne = async (model, n) => {
     const wait = options && options.timeoutMs ? (n === 0 ? options.timeoutMs : options.timeoutMs + 6000) : shortJob ? (n < models.length - 1 ? 10000 : 22000) : 0;
-    const limits = wait || (options && options.maxTokens) ? { timeoutMs: wait, maxTokens: options && options.maxTokens } : null;
+    // The whole request must end before the 60 seconds this function may run are
+    // over: each model gets what is left at most, and none is asked with almost nothing left.
+    const left = RUN_LIMIT_MS - (Date.now() - began);
+    if (left < 3000) {
+      tries.push({ model, status: 504, ms: 0 });
+      return { response: { ok: false, status: 504 }, data: { error: { message: "Out of time before this model could be asked." } }, model, outOfTime: true };
+    }
+    const limits = { timeoutMs: Math.min(wait || left, left), maxTokens: options && options.maxTokens };
     const startedAt = Date.now();
     // Gemma models take neither a thinking level nor JSON mode: the prompt alone asks for JSON
     const plain = /^gemma/i.test(model);
@@ -369,7 +377,9 @@ async function askGemini(apiKey, parts, options) {
     return { response: answer.response, data: answer.data, model };
   };
   // refused, missing, too slow or overloaded: the next model in the line answers
-  const worthNext = (status) => status === 429 || status === 404 || status >= 500;
+  // (a model that rejects the request itself, 400 or 403, is passed over too: the
+  // models differ in what they accept)
+  const worthNext = (status) => status === 429 || status === 404 || status === 403 || status === 400 || status >= 500;
 
   // Short jobs: the models are asked one after the other, but when a backup model
   // is still silent after HEDGE_LINE_MS the next one is asked as well, and whichever
@@ -436,7 +446,7 @@ async function askGemini(apiKey, parts, options) {
         const result = await tryOne(models[n], n);
         ({ response, data } = result);
         winner = result.model;
-        if (response.ok || !worthNext(response.status)) break;
+        if (response.ok || result.outOfTime || !worthNext(response.status)) break;
       }
     }
   }

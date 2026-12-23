@@ -271,10 +271,13 @@ minute and 14,400 a day. So one model alone runs out quickly.
 
 The server therefore asks a line of models: `GEMINI_MODEL`, then
 `GEMINI_LIVE_MODEL`, then the models in `GEMINI_BACKUPS` (default
-`gemini-3.5-flash-lite,gemma-4-31b-it`). When a model refuses (allowance used
-up), is missing or is overloaded, the next one answers, and that model is left
-out for a while (a minute for a per-minute limit, until the daily reset for a
-daily one). Live phrases start with the lighter models. Gemma models are used
+`gemini-3.5-flash-lite`, then four larger Flash models, `gemini-3.8-flash`,
+`gemini-3.7-flash`, `gemini-3.6-flash` and `gemini-3.5-flash`, with about 20
+requests a day each, then `gemma-4-31b-it`). When a model refuses (allowance
+used up), is missing, rejects the request or is overloaded, the next one
+answers, and that model is left out for a while (a minute for a per-minute
+limit, until the daily reset for a daily one). All the models together get at
+most 55 seconds for one request. Live phrases start with the lighter models. Gemma models are used
 for text only, without JSON mode or a thinking level. Mode `models` lists the
 models the key can use.
 
@@ -302,3 +305,12 @@ evening: 1 to 5 s for the main model, and the lighter model at times unavailable
   a correction; the tag then reads "Gemini · checked" or "Gemini · corrected".
   It costs one more request for each translation, which matters on the free
   tier. It lowers the chance of an error of meaning; it cannot rule one out.
+
+## Measuring the double-check
+
+`/check-eval.html` runs 30 test sentences through the server: each is translated
+and then checked, the way the "Double-check translations" switch does it. It
+shows every translation, what the check changed and why, and which model
+answered, and it copies the results as JSON. It sends about 60 requests to
+Gemini and takes about 5 minutes. The page is not linked from the app; delete
+the file when it is no longer needed.
